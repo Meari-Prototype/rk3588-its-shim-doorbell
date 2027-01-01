@@ -312,3 +312,9 @@
 | BL31 | 运行在 EL3 的安全固件（open TF-A 或 rkbin） |
 | FACS | 固件 ACPI 控制结构，其中的 Hardware Signature 供操作系统校验休眠映像 |
 | IORT、MADT、FADT、MCFG | ACPI 表：依次描述 ITS/SMMU 映射、中断控制器、平台标志与 PCIe 配置空间 |
+
+## 致谢
+
+感谢 Mario Bălănică（`edk2-rk3588` 维护者）提出 MCU 门铃方案的核心构想：为每个 SPI 在 DRAM 中按 GICv2m frame 布局预留门铃页、在 MADT 逐项声明，并由片上空闲 MCU 轮询转发至 `GICD_SETSPI_NSR`，从而在不占用 EL2 的前提下实现 PCIe MSI。
+
+![Mario 提出 MCU 门铃构想的对话截图](assets/mario-mcu-doorbell-idea.png)
