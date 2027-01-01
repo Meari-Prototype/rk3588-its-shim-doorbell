@@ -1,0 +1,156 @@
+From 47b613be8a6f025f8ceae1511d8f06409f57532b Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Sat, 3 Oct 2026 23:10:50 +0900
+Subject: [PATCH 1/2] Silicon/RK3588: Map RAM above 4GB from the DDR_MEM ATAG
+
+The memory map assumed that all RAM above 4GB is contiguous from
+0x100000000. On a 12GB ROCK 5T (4 x 3GB channels), the DDR blob reports
+it at 0x100000000-0x180000000, 0x2F0000000-0x300000000 and
+0x400000000-0x580000000 instead, so the hole at 0x180000000 got mapped
+as RAM and the board took an SError as soon as DXE used it.
+
+Map the RAM above 4GB from the DDR_MEM ATAG left by the DDR blob, and
+fall back to the previous contiguous mapping if the tag is missing or
+does not pass the sanity checks.
+
+Signed-off-by: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Library/PlatformLib/PlatformLib.inf       |  1 +
+ .../RK3588/Library/PlatformLib/Rk3588Mem.c    | 88 ++++++++++++++++++-
+ 2 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf
+index 697637f..0360d8c 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf
+@@ -36,6 +36,7 @@
+   PcdLib
+   PrintLib
+   ResetUtilityLib
++  RkAtagsLib
+   SaradcLib
+   SdramLib
+   SerialPortLib
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c
+index 8802eb2..95ddf66 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c
+@@ -15,13 +15,17 @@
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PcdLib.h>
+ #include <Library/Rk3588Mem.h>
++#include <Library/RkAtagsLib.h>
+ #include <Library/SdramLib.h>
+ 
+ UINT64         mSystemMemoryBase = FixedPcdGet64 (PcdSystemMemoryBase);
+ STATIC UINT64  mSystemMemorySize = FixedPcdGet64 (PcdSystemMemorySize);
+ 
++// Max number of System RAM regions above 4GB taken from the DDR_MEM ATAG.
++#define MAX_HIGH_MEMORY_BANKS  8
++
+ // The total number of descriptors, including the final "end-of-table" descriptor.
+-#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  12
++#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  (12 + MAX_HIGH_MEMORY_BANKS - 1)
+ 
+ STATIC BOOLEAN                    VirtualMemoryInfoInitialized = FALSE;
+ STATIC RK3588_MEMORY_REGION_INFO  VirtualMemoryInfo[MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS];
+@@ -32,6 +36,84 @@ STATIC RK3588_MEMORY_REGION_INFO  VirtualMemoryInfo[MAX_VIRTUAL_MEMORY_MAP_DESCR
+                        FixedPcdGet32(PcdFlashNvStorageFtwWorkingSize) + \
+                        FixedPcdGet32(PcdFlashNvStorageFtwSpareSize))
+ 
++/**
++  Add the System RAM above 4GB as reported by the DDR_MEM ATAG.
++
++  Some DDR configurations (e.g. 12GB made of 4 x 3GB channels) leave holes
++  above 4GB, so that RAM cannot be assumed to be contiguous.
++
++  @param[in,out] VirtualMemoryTable  The table to append the regions to.
++  @param[in,out] Index               Next free entry in the table.
++
++  @retval TRUE   The regions were added.
++  @retval FALSE  No usable ATAG was found and nothing was added.
++**/
++STATIC
++BOOLEAN
++AddHighMemoryFromAtags (
++  IN OUT ARM_MEMORY_REGION_DESCRIPTOR  *VirtualMemoryTable,
++  IN OUT UINTN                         *Index
++  )
++{
++  RKATAG_DDR_MEM  *DdrMem;
++  UINT32          Bank;
++  UINT32          HighBanks;
++  UINT64          Start;
++  UINT64          End;
++  UINT64          HighSize;
++
++  DdrMem = RkAtagsGetDdrMem ();
++  if ((DdrMem == NULL) || (DdrMem->Count == 0) || (DdrMem->Count > ARRAY_SIZE (DdrMem->Bank) / 2)) {
++    return FALSE;
++  }
++
++  //
++  // Bank[] holds all the base addresses first, followed by all the sizes.
++  //
++  HighBanks = 0;
++  HighSize  = 0;
++  for (Bank = 0; Bank < DdrMem->Count; Bank++) {
++    Start = DdrMem->Bank[Bank];
++    End   = Start + DdrMem->Bank[Bank + DdrMem->Count];
++    DEBUG ((DEBUG_INFO, "DDR bank %u: 0x%lx - 0x%lx\n", Bank, Start, End));
++
++    if (End == Start) {
++      continue;
++    }
++
++    if ((End < Start) || (((Start | End) & EFI_PAGE_MASK) != 0) || (End > 0x0000000900000000UL)) {
++      DEBUG ((DEBUG_WARN, "DDR_MEM ATAG looks invalid, ignoring it.\n"));
++      return FALSE;
++    }
++
++    if (End > 0x100000000UL) {
++      HighBanks++;
++      HighSize += End - MAX (Start, 0x100000000UL);
++    }
++  }
++
++  if ((HighBanks == 0) || (HighBanks > MAX_HIGH_MEMORY_BANKS) || (HighSize > mSystemMemorySize)) {
++    return FALSE;
++  }
++
++  for (Bank = 0; Bank < DdrMem->Count; Bank++) {
++    Start = MAX (DdrMem->Bank[Bank], 0x100000000UL);
++    End   = DdrMem->Bank[Bank] + DdrMem->Bank[Bank + DdrMem->Count];
++    if (End <= Start) {
++      continue;
++    }
++
++    VirtualMemoryTable[*Index].PhysicalBase = Start;
++    VirtualMemoryTable[*Index].VirtualBase  = Start;
++    VirtualMemoryTable[*Index].Length       = End - Start;
++    VirtualMemoryTable[*Index].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_WRITE_BACK;
++    VirtualMemoryInfo[*Index].Type          = RK3588_MEM_BASIC_REGION;
++    VirtualMemoryInfo[(*Index)++].Name      = L"System RAM >= 4GB";
++  }
++
++  return TRUE;
++}
++
+ /**
+   Return the Virtual Memory Map of your platform
+ 
+@@ -124,7 +206,9 @@ ArmPlatformGetVirtualMemoryMap (
+   VirtualMemoryInfo[Index].Type          = RK3588_MEM_UNMAPPED_REGION;
+   VirtualMemoryInfo[Index++].Name        = L"MMIO";
+ 
+-  if (mSystemMemorySize > 0x100000000UL) {
++  if (!AddHighMemoryFromAtags (VirtualMemoryTable, &Index) &&
++      (mSystemMemorySize > 0x100000000UL))
++  {
+     // Base System RAM >= 4GB
+     VirtualMemoryTable[Index].PhysicalBase = 0x100000000;
+     VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;
+-- 
+2.43.0
+

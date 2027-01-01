@@ -1,0 +1,19 @@
+Silicon/RK3588：EL2 垫片运行时在 ACPI 里描述 GIC ITS
+
+（中文版；提交用的英文版是 3-acpi-en.txt，两者内容对应。）
+
+当 ItsShimLib 的 HOB 表明垫片在运行、固件运行在 EL1、且垫片内存就位时，
+AcpiPlatformDxe：
+
+- 在 MADT 里加入 ITS0 和 ITS1 的 GIC ITS 结构；
+- 安装 IORT（revision 0），把每个 PCIe 根复合体的请求者 ID 映射到它对应
+  的 ITS（段 2～4 用 ITS0，段 0、1 用 ITS1）；
+- 清除 FADT 里的"MSI not supported"。
+
+ITS 按请求者 ID 区分设备，而在 PCIe ECAM 兼容模式 NXPMX6 下各段会共用
+总线号，因此此时改用 Single Device。Single Device 模式下 OS 通过设备 1
+（基址加 0x8000）访问端点，而端点记下的是它收到的配置写请求里的总线号
+和设备号，因此 IORT 把 OS 看到的请求者 ID（B:00.f）映射为端点实际使用
+的（B:01.f）。
+
+没有垫片时，各表不变。

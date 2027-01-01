@@ -1,0 +1,59 @@
+From 588c6c6a659fa5836ac14c5cd1d43cb86c72c877 Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 07:00:00 +0000
+Subject: [PATCH] UefiCpuPkg/ArmMmuLib: Invalidate I-cache after re-enabling
+ MMU
+
+In ArmReplaceLiveTranslationEntry(), the DisableMmu path clears
+SCTLR_ELx.M while leaving SCTLR_ELx.I set. Per Arm ARM D8.2.12.1
+(RWFZPW) and D7.5.5, instruction fetches while stage 1 is disabled
+with I=1 receive Outer Shareable, Inner/Outer Write-Through attributes
+(which remain Write-Through after combining with stage 2 Normal WB
+when HCR_EL2.FWB=0, Table D8-98).
+
+When running at EL1 under an EL2 hypervisor/shim with HCR_EL2.VM=1,
+stage 2 translation remains enabled while stage 1 is off, so Arm ARM
+D8.2.12.3 (RWLVZN) does not apply and cores such as Cortex-A55 keep
+branch prediction and the return stack active. Speculative fetches
+during the M=0 window can reach caller code (such as the return target
+in UpdateRegionMappingRecursive()) that was loaded into RAM and only
+cleaned to the PoU (a NOP on Cortex-A55 where CLIDR_EL1.LoUU=LoUIS=0),
+leaving the up-to-date code dirty in L2/L3 and stale in DRAM (PoC).
+On Cortex-A55 (TRM 2.5.6.6, 2.6.2.1), Write-Through fetches do not
+snoop L2/L3 yet may allocate the stale PoC line into the L1 I-cache.
+Re-enabling SCTLR_ELx.M followed only by ISB leaves any such poisoned
+L1I line intact, causing an immediate undefined-instruction exception
+(ESR EC=0x00) upon returning to the caller.
+
+Invalidate the instruction cache (ic iallu; dsb nsh; isb) immediately
+after re-enabling the MMU, in accordance with Arm ARM D7.5.7, D8.18.3,
+and B2.11.
+---
+ .../Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
+index 9720414..b25b57e 100644
+--- a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
++++ b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
+@@ -46,6 +46,17 @@
+   // re-enable the MMU
+   msr   sctlr_el\el, x8
+   isb
++
++  // While stage 1 was disabled with SCTLR_ELx.I set (notably at EL1 with
++  // stage 2 translation enabled, where branch prediction stays active),
++  // speculative instruction fetches used Write-Through attributes and may
++  // have bypassed dirty Write-Back lines in unified caches and allocated
++  // stale PoC data into the L1 instruction cache (Arm ARM D7.5.5, D7.5.7,
++  // D8.18.3, B2.11). Invalidate all I-cache entries now that stage 1
++  // Write-Back attributes are back in effect.
++  ic    iallu
++  dsb   nsh
++  isb
+   b     .L2_\@
+ 
+ .L1_\@:
+-- 
+2.43.0
+

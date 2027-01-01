@@ -1,0 +1,59 @@
+#/** @file
+#
+#  RK3588 GIC-600 ITS 的 EL2 垫片（Rockchip 勘误 3588001）。
+#
+#  Copyright (c) 2026, Meari
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+#**/
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = ItsShimLib
+  FILE_GUID                      = F26BE68B-4E1F-4DAC-BFC1-E8A5FCCC91FD
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = ItsShimLib|SEC
+
+[Sources]
+  ItsShimDecode.c
+  ItsShimDecode.h
+  ItsShimInternal.h
+  ItsShimInstall.c
+  ItsShimTrap.c
+
+[Sources.AARCH64]
+  AArch64/ItsShimVectors.S
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Silicon/Rockchip/RockchipPkg.dec
+  Silicon/Rockchip/RK3588/RK3588.dec
+
+[LibraryClasses]
+  BaseVariableLib
+  DebugLib
+  HobLib
+  PcdLib
+  RkAtagsLib
+
+[Guids]
+  gRK3588DxeFormSetGuid
+  gRK3588ItsShimHobGuid
+
+[FixedPcd]
+  gArmPlatformTokenSpaceGuid.PcdCoreCount
+  gArmTokenSpaceGuid.PcdFvBaseAddress
+  gArmTokenSpaceGuid.PcdFvSize
+  gArmTokenSpaceGuid.PcdGicDistributorBase
+  gArmTokenSpaceGuid.PcdGicRedistributorsBase
+
+[BuildOptions]
+  #
+  # 处理程序运行时，FP/SIMD 寄存器中仍是 OS 的状态，处理程序不得访问这些寄存器。
+  #
+  GCC:*_*_AARCH64_CC_FLAGS = -mgeneral-regs-only -mstrict-align

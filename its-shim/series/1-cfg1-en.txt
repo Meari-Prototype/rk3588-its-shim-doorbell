@@ -1,0 +1,28 @@
+Silicon/RK3588: Turn off the CFG1 window of single-device PCIe segments
+
+In the ACPI PCIe ECAM compatibility mode "Single Device", the MCFG
+describes each segment that is not ECAM compliant with a single bus at
+base + 0x8000, and the OS scans 32 devices on it, 32 KB apart. Its
+device 0 is device 1 of bus 1 in the CFG0 window (iATU region 0), where
+the endpoint answers, and its devices 1-30 fall where no iATU region
+translates. Its device 31 is at base + 1 MB, where the CFG1 window (iATU
+region 1, bus 2 and above) starts, so that access goes out as a Type 1
+configuration request to the endpoint.
+
+An endpoint must handle a Type 1 request as Unsupported Request. The
+NVMe and Wi-Fi controllers on the ROCK 5T do, but the RTL8125 returns
+some of its registers instead (the vendor and device IDs read back are
+bytes of its MAC address), and Windows adds a device that does not exist
+whenever it scans the bus again, for example on a device rescan or a
+resume from hibernation.
+
+Nothing can reach a second bus in this mode, so turn off iATU region 1
+of those segments at ExitBootServices, for the controllers the host
+bridge library brought up (the DBI of the others may not be clocked).
+The OS's device 31 then reads all ones like its devices 1-30.
+
+Move the iATU register definitions from PciHostBridgeInit.c to
+Rk3588Pcie.h so that AcpiPlatformDxe can use them.
+
+Tested on a ROCK 5T with Windows 11: a device rescan no longer adds the
+device. Resume from hibernation was not repeated with this change.

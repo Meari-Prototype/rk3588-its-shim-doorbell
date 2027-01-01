@@ -1,0 +1,147 @@
+From 5edca66a3d279b6bb040685341332a3a4737752e Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:20:09 +0000
+Subject: [PATCH 5/5] Silicon/RK3588: Install the GIC ITS shim from PlatformLib
+
+ArmPlatformInitialize() calls ItsShimInstall() on the primary core
+before the MMU is turned on. ArmPlatformGetVirtualMemoryMap() publishes
+the shim HOB in every boot and, while the shim runs or holds the record
+of a panic for this boot to report, carves its 256 KB at 0x08000000 out
+of the RAM below OP-TEE as a reserved region.
+
+Static assertions keep the OP-TEE base and size and the DRAM bank limit
+in step with ItsShimLib.h, which validates the DRAM banks with the same
+rules, and the TF-A region uses RK3588_TFA_SIZE.
+
+The shim is disabled by default.
+
+Tested on a Radxa ROCK 5T (16 GB) with an open TF-A v2.15.0 snapshot and
+v2.16.0 and with rkbin v1.56 BL31: Armbian (device tree, kernel with the
+3588001 workaround), Debian 6.12 booted with ACPI, and Windows 11
+(26100), with the NVMe drive and both RTL8125 actually using MSI/MSI-X
+through the ITS (on Windows with rtw89win 0.0.12.22, the RTL8852BE
+skips its message-signaled interrupt resource and stays on INTx); CPU
+hotplug, PSCI error paths, MSI affinity stress, the watchdog and panic
+paths, and the shim disabled. ItsShim-en.md, section 13, has the
+details.
+---
+ .../Library/PlatformLib/PlatformLib.inf       |  1 +
+ .../RK3588/Library/PlatformLib/Rk3588.c       |  9 +++++
+ .../RK3588/Library/PlatformLib/Rk3588Mem.c    | 37 ++++++++++++++++++-
+ 3 files changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf
+index 1928608..0bf1507 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/PlatformLib.inf
+@@ -32,6 +32,7 @@
+   ArmLib
+   BaseVariableLib
+   IoLib
++  ItsShimLib
+   MemoryAllocationLib
+   PcdLib
+   PrintLib
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588.c b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588.c
+index d1928e3..da01857 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588.c
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588.c
+@@ -10,6 +10,7 @@
+  **/
+ 
+ #include <Library/IoLib.h>
++#include <Library/ItsShimLib.h>
+ #include <Library/ArmPlatformLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/BaseVariableLib.h>
+@@ -61,6 +62,14 @@ ArmPlatformInitialize (
+     }
+   }
+ 
++  //
++  // If enabled in the setup, continue at EL1 from here on, under the
++  // GIC ITS shim. Must happen before the MMU is turned on.
++  //
++  if ((MpId & FixedPcdGet32 (PcdArmPrimaryCoreMask)) == FixedPcdGet32 (PcdArmPrimaryCore)) {
++    ItsShimInstall ();
++  }
++
+   Size   = sizeof (UINT64);
+   Status = BaseGetVariable (
+              L"DebugSerialPortBaudRate",
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c
+index 9ecfecb..0484200 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/PlatformLib/Rk3588Mem.c
+@@ -12,6 +12,7 @@
+ 
+ #include <Library/ArmPlatformLib.h>
+ #include <Library/DebugLib.h>
++#include <Library/ItsShimLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PcdLib.h>
+ #include <Library/Rk3588Mem.h>
+@@ -21,7 +22,7 @@
+ #define MAX_DRAM_BANKS  10
+ 
+ // The total number of descriptors, including the final "end-of-table" descriptor.
+-#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  (8 + MAX_DRAM_BANKS)
++#define MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS  (10 + MAX_DRAM_BANKS)
+ 
+ STATIC BOOLEAN                    VirtualMemoryInfoInitialized = FALSE;
+ STATIC RK3588_MEMORY_REGION_INFO  VirtualMemoryInfo[MAX_VIRTUAL_MEMORY_MAP_DESCRIPTORS];
+@@ -35,6 +36,14 @@ STATIC RK3588_MEMORY_REGION_INFO  VirtualMemoryInfo[MAX_VIRTUAL_MEMORY_MAP_DESCR
+ #define OpteeBase  0x08400000
+ #define OpteeSize  0x1000000
+ 
++//
++// The GIC ITS shim keeps out of the secure world memory and validates the
++// DRAM banks with the same rules: keep the values in step.
++//
++STATIC_ASSERT (OpteeBase == RK3588_OPTEE_BASE, "OP-TEE base differs from ItsShimLib.h");
++STATIC_ASSERT (OpteeSize == RK3588_OPTEE_SIZE, "OP-TEE size differs from ItsShimLib.h");
++STATIC_ASSERT (MAX_DRAM_BANKS == RK3588_MAX_DRAM_BANKS, "DRAM bank count differs from ItsShimLib.h");
++
+ /**
+   Add the System RAM reported by the DDR init blob in the DDR_MEM ATAG.
+ 
+@@ -143,7 +152,7 @@ ArmPlatformGetVirtualMemoryMap (
+   //
+   VirtualMemoryTable[Index].PhysicalBase = 0x00000000;
+   VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;
+-  VirtualMemoryTable[Index].Length       = 0x200000;
++  VirtualMemoryTable[Index].Length       = RK3588_TFA_SIZE;
+   VirtualMemoryTable[Index].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_UNCACHED_UNBUFFERED;
+   VirtualMemoryInfo[Index].Type          = RK3588_MEM_UNMAPPED_REGION;
+   VirtualMemoryInfo[Index++].Name        = L"TF-A + Shared Memory";
+@@ -172,6 +181,30 @@ ArmPlatformGetVirtualMemoryMap (
+   VirtualMemoryInfo[Index].Type          = RK3588_MEM_BASIC_REGION;
+   VirtualMemoryInfo[Index++].Name        = L"System RAM (< OP-TEE)";
+ 
++  //
++  // GIC ITS shim: tell the DXE drivers whether it runs and why (in every
++  // boot), and carve its memory out of the RAM below OP-TEE while it runs
++  // (or while it holds the record of a shim panic for this boot to read).
++  //
++  ItsShimPublishHob ();
++  if (ItsShimMemoryInUse ()) {
++    VirtualMemoryTable[Index - 1].Length = ITS_SHIM_BASE - VirtualMemoryTable[Index - 1].PhysicalBase;
++
++    VirtualMemoryTable[Index].PhysicalBase = ITS_SHIM_BASE;
++    VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;
++    VirtualMemoryTable[Index].Length       = ITS_SHIM_SIZE;
++    VirtualMemoryTable[Index].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_WRITE_BACK;
++    VirtualMemoryInfo[Index].Type          = RK3588_MEM_RESERVED_REGION;
++    VirtualMemoryInfo[Index++].Name        = L"GIC ITS Shim";
++
++    VirtualMemoryTable[Index].PhysicalBase = ITS_SHIM_BASE + ITS_SHIM_SIZE;
++    VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;
++    VirtualMemoryTable[Index].Length       = OpteeBase - VirtualMemoryTable[Index].PhysicalBase;
++    VirtualMemoryTable[Index].Attributes   = ARM_MEMORY_REGION_ATTRIBUTE_WRITE_BACK;
++    VirtualMemoryInfo[Index].Type          = RK3588_MEM_BASIC_REGION;
++    VirtualMemoryInfo[Index++].Name        = L"System RAM (< OP-TEE)";
++  }
++
+   // OP-TEE Region
+   VirtualMemoryTable[Index].PhysicalBase = OpteeBase;
+   VirtualMemoryTable[Index].VirtualBase  = VirtualMemoryTable[Index].PhysicalBase;

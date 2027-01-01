@@ -1,0 +1,372 @@
+From 439d37e1f928b7acb5c82a2ec7f3b4497b654902 Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:20:09 +0000
+Subject: [PATCH 4/5] Silicon/RK3588: Add the setup option and status of the
+ GIC ITS shim
+
+Add the option "GIC ITS for MSI (EL2 shim, experimental)" (variable
+ItsShimMode, default disabled: PcdItsShimModeDefault) with the choices
+disabled, enabled and next boot only; enabled and next boot only are
+also offered with diagnostics. RK3588Dxe sets "next boot only" back to
+disabled once SEC has read it, so a failed boot is followed by one
+without the shim, and resets values SEC does not accept to the default.
+
+RK3588Dxe also:
+- publishes the volatile variable ItsShimStatus: whether the shim runs
+  in this boot, and if not, why (as SEC found it),
+- reports a shim panic that ended the previous boot in the debug log and
+  in the volatile variable ItsShimLastPanic,
+- asks the shim at ExitBootServices to make the firmware volume, which
+  its EL2 code runs from, read-only and not executable for EL1 and EL0.
+---
+ .../RK3588/Drivers/RK3588Dxe/ConfigTable.c    | 183 ++++++++++++++++++
+ .../RK3588/Drivers/RK3588Dxe/RK3588Dxe.inf    |   6 +
+ .../RK3588/Drivers/RK3588Dxe/RK3588DxeHii.uni |  12 ++
+ .../RK3588/Drivers/RK3588Dxe/RK3588DxeHii.vfr |  17 ++
+ .../Silicon/Rockchip/RK3588/RK3588.dec        |   2 +
+ .../Rockchip/RK3588/RK3588Base.dsc.inc        |   2 +
+ 6 files changed, 222 insertions(+)
+
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/ConfigTable.c b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/ConfigTable.c
+index f0cec74..0297676 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/ConfigTable.c
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/ConfigTable.c
+@@ -7,9 +7,14 @@
+  *
+  **/
+ 
++#include <Guid/EventGroup.h>
++#include <Library/ArmSmcLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
++#include <Library/HobLib.h>
++#include <Library/ItsShimLib.h>
+ #include <Library/RockchipPlatformLib.h>
++#include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
+ #include <VarStoreData.h>
+ 
+@@ -35,6 +40,157 @@ IsFdtCompatModeSupported (
+   return PlatformGetDtbFileGuid (CompatMode) != NULL;
+ }
+ 
++/**
++  Report a shim panic that ended the previous boot: SEC skipped the shim
++  for this boot and passed the record on (ItsShimPublishHob()). It goes to
++  the debug log and to the volatile variable ItsShimLastPanic (five UINT64:
++  reason, ESR_EL2, ELR_EL2, FAR_EL2, MPIDR_EL1), readable from the OS
++  until the next reset.
++**/
++STATIC
++VOID
++ReportItsShimPanic (
++  VOID
++  )
++{
++  VOID                     *Hob;
++  CONST ITS_SHIM_HOB_DATA  *Data;
++  EFI_STATUS               Status;
++
++  Hob = GetFirstGuidHob (&gRK3588ItsShimHobGuid);
++  if ((Hob == NULL) || (GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (ITS_SHIM_HOB_DATA))) {
++    return;
++  }
++
++  Data = GET_GUID_HOB_DATA (Hob);
++  if ((Data->Flags & ITS_SHIM_HOB_SKIPPED) == 0) {
++    return;
++  }
++
++  DEBUG ((
++    DEBUG_ERROR,
++    "ItsShim: the previous boot ended in a shim panic (reason %lu, ESR 0x%lx, ELR 0x%lx, FAR 0x%lx, MPIDR 0x%lx); "
++    "the shim is off for this boot\n",
++    Data->Panic,
++    Data->PanicEsr,
++    Data->PanicElr,
++    Data->PanicFar,
++    Data->PanicCpu
++    ));
++
++  Status = gRT->SetVariable (
++                  L"ItsShimLastPanic",
++                  &gRK3588DxeFormSetGuid,
++                  EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
++                  5 * sizeof (UINT64),
++                  (VOID *)&Data->Panic
++                  );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "ItsShim: Couldn't set ItsShimLastPanic. Status=%r\n", Status));
++  }
++}
++
++/**
++  Publish why the shim does or does not run in this boot, as SEC found it
++  (ItsShimPublishHob()), as the volatile variable ItsShimStatus
++  (ITS_SHIM_STATUS_DATA), readable from the OS until the next reset.
++**/
++STATIC
++VOID
++PublishItsShimStatus (
++  VOID
++  )
++{
++  VOID                     *Hob;
++  CONST ITS_SHIM_HOB_DATA  *Data;
++  EFI_STATUS               Status;
++
++  Hob = GetFirstGuidHob (&gRK3588ItsShimHobGuid);
++  if ((Hob == NULL) || (GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (ITS_SHIM_HOB_DATA))) {
++    return;
++  }
++
++  Data = GET_GUID_HOB_DATA (Hob);
++  DEBUG ((
++    DEBUG_INFO,
++    "ItsShim: status %u (ItsShimMode 0x%x, detail 0x%lx)\n",
++    Data->Status.Status,
++    Data->Status.Mode,
++    Data->Status.Detail
++    ));
++
++  Status = gRT->SetVariable (
++                  L"ItsShimStatus",
++                  &gRK3588DxeFormSetGuid,
++                  EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
++                  sizeof (Data->Status),
++                  (VOID *)&Data->Status
++                  );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "ItsShim: Couldn't set ItsShimStatus. Status=%r\n", Status));
++  }
++}
++
++/**
++  ExitBootServices: from now on no firmware code runs from the firmware
++  volume at EL1, so have the shim make it read-only and not executable for
++  EL1 and EL0 (ITS_SHIM_HVC_PROTECT_FIRMWARE). The EL2 code of the shim,
++  which runs from the volume, is then out of the OS's reach. The call goes
++  through SMC, which the shim takes (without the shim, TF-A would answer
++  NOT_SUPPORTED).
++**/
++STATIC
++VOID
++EFIAPI
++ItsShimExitBootServices (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  ARM_SMC_ARGS  Args;
++
++  ZeroMem (&Args, sizeof (Args));
++  Args.Arg0 = ITS_SHIM_HVC_PROTECT_FIRMWARE;
++  ArmCallSmc (&Args);
++}
++
++/**
++  While the shim is active, arrange for ItsShimExitBootServices().
++**/
++STATIC
++VOID
++SetupItsShimProtection (
++  VOID
++  )
++{
++  EFI_HOB_GUID_TYPE        *Hob;
++  CONST ITS_SHIM_HOB_DATA  *Data;
++  EFI_EVENT                Event;
++  EFI_STATUS               Status;
++
++  Hob = GetFirstGuidHob (&gRK3588ItsShimHobGuid);
++  if ((Hob == NULL) || (GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (ITS_SHIM_HOB_DATA))) {
++    return;
++  }
++
++  Data = GET_GUID_HOB_DATA (Hob);
++  if ((Data->Flags & ITS_SHIM_HOB_ACTIVE) == 0) {
++    return;
++  }
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_CALLBACK,
++                  ItsShimExitBootServices,
++                  NULL,
++                  &gEfiEventExitBootServicesGuid,
++                  &Event
++                  );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "ItsShim: Couldn't create the ExitBootServices event. Status=%r\n", Status));
++  }
++}
++
+ STATIC
+ BOOLEAN
+ IsAcpiPcieEcamCompatModeSupported (
+@@ -101,6 +257,33 @@ SetupConfigTableVariables (
+     ASSERT_EFI_ERROR (Status);
+   }
+ 
++  Size   = sizeof (UINT8);
++  Status = gRT->GetVariable (
++                  L"ItsShimMode",
++                  &gRK3588DxeFormSetGuid,
++                  NULL,
++                  &Size,
++                  &Var8
++                  );
++  if (EFI_ERROR (Status) || ((Var8 != ITS_SHIM_MODE_DISABLED) && !ITS_SHIM_MODE_ENABLES (Var8))) {
++    //
++    // Missing, or a value SEC does not accept (it kept the shim off).
++    //
++    Status = PcdSet8S (PcdItsShimMode, FixedPcdGet8 (PcdItsShimModeDefault));
++    ASSERT_EFI_ERROR (Status);
++  } else if ((Var8 & ITS_SHIM_MODE_MASK) == ITS_SHIM_MODE_NEXT_BOOT) {
++    //
++    // Enabled for this boot only (SEC has read it already): if the boot
++    // fails, the next one runs without the shim.
++    //
++    Status = PcdSet8S (PcdItsShimMode, ITS_SHIM_MODE_DISABLED);
++    ASSERT_EFI_ERROR (Status);
++  }
++
++  PublishItsShimStatus ();
++  ReportItsShimPanic ();
++  SetupItsShimProtection ();
++
+   FirstFdtCompatModeSupported = FDT_COMPAT_MODE_UNSUPPORTED;
+ 
+   for (Index = 0; Index < ARRAY_SIZE (mFdtCompatModeVarTable); Index++) {
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588Dxe.inf b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588Dxe.inf
+index b17ab8f..addd50e 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588Dxe.inf
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588Dxe.inf
+@@ -37,8 +37,10 @@
+   Silicon/Rockchip/RockchipPkg.dec
+ 
+ [LibraryClasses]
++  ArmSmcLib
+   CacheMaintenanceLib
+   DebugLib
++  HobLib
+   IoLib
+   BaseMemoryLib
+   UefiBootServicesTableLib
+@@ -102,6 +104,8 @@
+   gRK3588TokenSpaceGuid.PcdConfigTableMode
+   gRK3588TokenSpaceGuid.PcdAcpiPcieEcamCompatModeDefault
+   gRK3588TokenSpaceGuid.PcdAcpiPcieEcamCompatMode
++  gRK3588TokenSpaceGuid.PcdItsShimModeDefault
++  gRK3588TokenSpaceGuid.PcdItsShimMode
+   gRK3588TokenSpaceGuid.PcdFdtCompatModeDefault
+   gRK3588TokenSpaceGuid.PcdFdtCompatMode
+   gRK3588TokenSpaceGuid.PcdFdtForceGopDefault
+@@ -144,7 +148,9 @@
+   gRK3588TokenSpaceGuid.PcdHdmiSignalingMode
+ 
+ [Guids]
++  gEfiEventExitBootServicesGuid
+   gRK3588DxeFormSetGuid
++  gRK3588ItsShimHobGuid
+ 
+ [Depex]
+   TRUE
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.uni b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.uni
+index 7360c0d..e60abc3 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.uni
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.uni
+@@ -247,6 +247,18 @@
+ #string STR_ACPI_PCIE_ECAM_COMPAT_MODE_NXPMX6              #language en-US "NXPMX6"
+ #string STR_ACPI_PCIE_ECAM_COMPAT_MODE_GRAVITON            #language en-US "AMAZON GRAVITON"
+ 
++#string STR_ITS_SHIM_PROMPT                                #language en-US "GIC ITS for MSI (EL2 shim, experimental)"
++#string STR_ITS_SHIM_HELP                                  #language en-US "Describe the GIC ITS to the OS so that PCIe devices can use MSI/MSI-X.\n\n"
++                                                                           "The RK3588 ITS can't access its tables coherently (Rockchip erratum 3588001). A small resident shim makes up for it: it stays at EL2 and runs the firmware and the OS at EL1. While it is enabled, Hyper-V, KVM and other hypervisors can't run, and an OS hibernated with the other setting starts afresh instead of resuming.\n\n"
++                                                                           "With Windows, the PCIe ECAM compatibility mode NXPMX6 is replaced by Single Device, which shows only the first bus of each PCIe port: devices behind a PCIe switch or bridge are not visible.\n\n"
++                                                                           "'Next boot only' enables it for one boot: the firmware sets it back to disabled early during that boot (before the setup screen), so if the OS then fails to start, the board starts without it after a reset.\n\n"
++                                                                           "If the shim stops on an internal error, or an ITS stops processing commands for 10 seconds, the board resets and the next boot runs without it; the error is in the debug log and in the ItsShimLastPanic variable.\n\n"
++                                                                           "The choices 'with diagnostics' also record GIC-600 errors and check the first interrupt mapping of each ITS in the shim log, and reset the board after 2 seconds instead of 10. They are meant for testing.\n\n"
++                                                                           "Tested on the Radxa ROCK 5T. Disable this if the OS fails to boot or PCIe devices stop working."
++#string STR_ITS_SHIM_NEXT_BOOT                             #language en-US "Next boot only"
++#string STR_ITS_SHIM_ENABLED_DIAGNOSTICS                   #language en-US "Enabled, with diagnostics"
++#string STR_ITS_SHIM_NEXT_BOOT_DIAGNOSTICS                 #language en-US "Next boot only, with diagnostics"
++
+ #string STR_CONFIG_TABLE_FDT_SUBTITLE                      #language en-US "Device Tree Configuration"
+ 
+ #string STR_FDT_COMPAT_MODE_PROMPT                         #language en-US "Compatibility Mode"
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.vfr b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.vfr
+index 61ee79a..3a04f45 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.vfr
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/RK3588Dxe/RK3588DxeHii.vfr
+@@ -188,6 +188,11 @@ formset
+       name  = AcpiPcieEcamCompatMode,
+       guid  = RK3588DXE_FORMSET_GUID;
+ 
++    efivarstore ITS_SHIM_VARSTORE_DATA,
++      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
++      name  = ItsShimMode,
++      guid  = RK3588DXE_FORMSET_GUID;
++
+     efivarstore FDT_COMPAT_MODE_VARSTORE_DATA,
+       attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+       name  = FdtCompatMode,
+@@ -812,6 +817,18 @@ formset
+           option text = STRING_TOKEN(STR_CONFIG_TABLE_MODE_ACPI_FDT), value = CONFIG_TABLE_MODE_ACPI_FDT, flags = 0;
+         endoneof;
+ 
++        oneof varid = ItsShimMode.State,
++          prompt      = STRING_TOKEN(STR_ITS_SHIM_PROMPT),
++          help        = STRING_TOKEN(STR_ITS_SHIM_HELP),
++          flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
++          default     = FixedPcdGet8 (PcdItsShimModeDefault),
++          option text = STRING_TOKEN(STR_DISABLED), value = ITS_SHIM_MODE_DISABLED, flags = 0;
++          option text = STRING_TOKEN(STR_ENABLED), value = ITS_SHIM_MODE_ENABLED, flags = 0;
++          option text = STRING_TOKEN(STR_ITS_SHIM_NEXT_BOOT), value = ITS_SHIM_MODE_NEXT_BOOT, flags = 0;
++          option text = STRING_TOKEN(STR_ITS_SHIM_ENABLED_DIAGNOSTICS), value = ITS_SHIM_MODE_ENABLED_DIAGNOSTICS, flags = 0;
++          option text = STRING_TOKEN(STR_ITS_SHIM_NEXT_BOOT_DIAGNOSTICS), value = ITS_SHIM_MODE_NEXT_BOOT_DIAGNOSTICS, flags = 0;
++        endoneof;
++
+         suppressif (get(ConfigTableMode.Mode) & CONFIG_TABLE_MODE_ACPI) == 0;
+           subtitle text = STRING_TOKEN(STR_NULL_STRING);
+           subtitle text = STRING_TOKEN(STR_CONFIG_TABLE_ACPI_SUBTITLE);
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588.dec b/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588.dec
+index a457785..64e3ce3 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588.dec
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588.dec
+@@ -49,6 +49,7 @@
+ 
+   gRK3588TokenSpaceGuid.PcdConfigTableModeDefault|0|UINT32|0x00010300
+   gRK3588TokenSpaceGuid.PcdAcpiPcieEcamCompatModeDefault|0|UINT32|0x00010301
++  gRK3588TokenSpaceGuid.PcdItsShimModeDefault|0|UINT8|0x00010303
+   gRK3588TokenSpaceGuid.PcdFdtCompatModeDefault|0|UINT32|0x00010351
+   gRK3588TokenSpaceGuid.PcdFdtForceGopDefault|0|UINT8|0x00010352
+   gRK3588TokenSpaceGuid.PcdFdtSupportOverridesDefault|0|UINT8|0x00010353
+@@ -121,6 +122,7 @@
+ 
+   gRK3588TokenSpaceGuid.PcdConfigTableMode|0|UINT32|0x00000300
+   gRK3588TokenSpaceGuid.PcdAcpiPcieEcamCompatMode|0|UINT32|0x00000301
++  gRK3588TokenSpaceGuid.PcdItsShimMode|0|UINT8|0x00000303
+   gRK3588TokenSpaceGuid.PcdFdtCompatMode|0|UINT32|0x00000351
+   gRK3588TokenSpaceGuid.PcdFdtForceGop|0|UINT8|0x00000352
+   gRK3588TokenSpaceGuid.PcdFdtSupportOverrides|0|UINT8|0x00000353
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588Base.dsc.inc b/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588Base.dsc.inc
+index d44b9aa..8d99f40 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588Base.dsc.inc
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/RK3588Base.dsc.inc
+@@ -283,6 +283,7 @@
+   #
+   gRK3588TokenSpaceGuid.PcdConfigTableModeDefault|$(CONFIG_TABLE_MODE_ACPI_FDT)
+   gRK3588TokenSpaceGuid.PcdAcpiPcieEcamCompatModeDefault|$(ACPI_PCIE_ECAM_COMPAT_MODE_AUTO)
++  gRK3588TokenSpaceGuid.PcdItsShimModeDefault|FALSE
+   gRK3588TokenSpaceGuid.PcdFdtCompatModeDefault|$(FDT_COMPAT_MODE_MAINLINE)
+   gRK3588TokenSpaceGuid.PcdFdtForceGopDefault|FALSE
+   gRK3588TokenSpaceGuid.PcdFdtSupportOverridesDefault|FALSE
+@@ -373,6 +374,7 @@
+   #
+   gRK3588TokenSpaceGuid.PcdConfigTableMode|L"ConfigTableMode"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdConfigTableModeDefault
+   gRK3588TokenSpaceGuid.PcdAcpiPcieEcamCompatMode|L"AcpiPcieEcamCompatMode"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdAcpiPcieEcamCompatModeDefault
++  gRK3588TokenSpaceGuid.PcdItsShimMode|L"ItsShimMode"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdItsShimModeDefault
+   gRK3588TokenSpaceGuid.PcdFdtCompatMode|L"FdtCompatMode"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdFdtCompatModeDefault
+   gRK3588TokenSpaceGuid.PcdFdtForceGop|L"FdtForceGop"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdFdtForceGopDefault
+   gRK3588TokenSpaceGuid.PcdFdtSupportOverrides|L"FdtSupportOverrides"|gRK3588DxeFormSetGuid|0x0|gRK3588TokenSpaceGuid.PcdFdtSupportOverridesDefault

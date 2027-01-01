@@ -1,0 +1,40 @@
+From ac186c6031f4c51c3ba29ed924cbb9f127251a98 Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 07:00:00 +0000
+Subject: [PATCH] MdePkg/AArch64Mmu: Place Normal WB at MAIR index 0
+
+Swap TT_ATTR_INDX_MEMORY_WRITE_BACK (0x0 << 2) and
+TT_ATTR_INDX_DEVICE_MEMORY (0x3 << 2) so firmware programs
+MAIR_EL2 = 0x00BB44FF (index 0 = Normal WB). Windows ARM64
+winresume.efi inherits MAIR_EL2 and hardcodes AttrIndx=0 in its
+EL2 transition page tables during S4 hibernate resume.
+---
+ MdePkg/Include/AArch64/AArch64Mmu.h | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/MdePkg/Include/AArch64/AArch64Mmu.h b/MdePkg/Include/AArch64/AArch64Mmu.h
+index dd49228..54330b7 100644
+--- a/MdePkg/Include/AArch64/AArch64Mmu.h
++++ b/MdePkg/Include/AArch64/AArch64Mmu.h
+@@ -56,10 +56,16 @@
+ #define TT_TYPE_BLOCK_ENTRY_LEVEL3  0x3
+ 
+ #define TT_ATTR_INDX_MASK                  (0x7 << 2)
+-#define TT_ATTR_INDX_DEVICE_MEMORY         (0x0 << 2)
++//
++// Place Write-Back Normal memory at MAIR index 0 (0xFF) and Device-nGnRnE at
++// index 3 (0x00), yielding MAIR_ELx = 0x00BB44FF. Windows ARM64 winresume.efi
++// inherits MAIR_EL2 from firmware and hardcodes AttrIndx=0 (0x723/0x7A3) in
++// its EL2 transition page tables.
++//
++#define TT_ATTR_INDX_MEMORY_WRITE_BACK     (0x0 << 2)
+ #define TT_ATTR_INDX_MEMORY_NON_CACHEABLE  (0x1 << 2)
+ #define TT_ATTR_INDX_MEMORY_WRITE_THROUGH  (0x2 << 2)
+-#define TT_ATTR_INDX_MEMORY_WRITE_BACK     (0x3 << 2)
++#define TT_ATTR_INDX_DEVICE_MEMORY         (0x3 << 2)
+ 
+ #define TT_AP_MASK   (0x3UL << 6)
+ #define TT_AP_NO_RW  (0x0UL << 6)
+-- 
+2.43.0
+

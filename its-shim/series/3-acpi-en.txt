@@ -1,0 +1,19 @@
+Silicon/RK3588: Describe the GIC ITS in ACPI while the EL2 shim runs
+
+When the HOB from ItsShimLib says that the shim is active, and the
+firmware runs at EL1 with the shim's memory in place, AcpiPlatformDxe:
+
+- adds the GIC ITS structures of ITS0 and ITS1 to the MADT,
+- installs an IORT (revision 0) that maps the requester IDs of each PCIe
+  root complex to its ITS (ITS0 for segments 2-4, ITS1 for 0 and 1),
+- clears "MSI not supported" in the FADT.
+
+The ITS tells devices apart by requester ID, so in the PCIe ECAM
+compatibility mode NXPMX6, where the segments would share bus numbers,
+Single Device is used instead. In Single Device mode the OS reaches the
+endpoint through device 1 (base + 0x8000) while the endpoint captures
+the bus and device number of the configuration writes it gets, so the
+IORT maps the requester IDs the OS sees (B:00.f) to those the endpoint
+uses (B:01.f).
+
+Without the shim, the tables do not change.

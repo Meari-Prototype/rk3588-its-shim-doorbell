@@ -1,0 +1,16 @@
+Silicon/RK3588: Add the setup option and status of the GIC ITS shim
+
+Add the option "GIC ITS for MSI (EL2 shim, experimental)" (variable
+ItsShimMode, default disabled: PcdItsShimModeDefault) with the choices
+disabled, enabled and next boot only; enabled and next boot only are
+also offered with diagnostics. RK3588Dxe sets "next boot only" back to
+disabled once SEC has read it, so a failed boot is followed by one
+without the shim, and resets values SEC does not accept to the default.
+
+RK3588Dxe also:
+- publishes the volatile variable ItsShimStatus: whether the shim runs
+  in this boot, and if not, why (as SEC found it),
+- reports a shim panic that ended the previous boot in the debug log and
+  in the volatile variable ItsShimLastPanic,
+- asks the shim at ExitBootServices to make the firmware volume, which
+  its EL2 code runs from, read-only and not executable for EL1 and EL0.

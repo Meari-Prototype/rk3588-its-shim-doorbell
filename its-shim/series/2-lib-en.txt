@@ -1,0 +1,36 @@
+Silicon/RK3588: Add ItsShimLib, an EL2 shim for the GIC-600 ITS
+
+The GIC-600 ITS and Redistributors of the RK3588 access their tables
+(command queue, device and collection tables, ITTs, LPI property and
+pending tables) without snooping the CPU caches (Rockchip erratum
+3588001). Linux handles this (ROCKCHIP_ERRATUM_3588001). An OS that
+programs the GIC as cache coherent, as ACPI describes it, can't use
+LPIs, so the ACPI tables leave the ITS out and PCIe devices use INTx.
+
+ItsShimLib runs in SEC on the primary core, at EL2 with the MMU off.
+When the variable ItsShimMode enables it, it stays resident at EL2 in
+256 KB of DRAM below OP-TEE (0x08000000) and runs the rest of the
+firmware and the OS at EL1 under an identity stage 2:
+
+- It traps the first 4 KB page of the two ITS control frames and of the
+  eight Redistributor RD_base frames, programs the table base registers
+  as Non-shareable and Non-cacheable (reads return what the OS wrote),
+  and cleans the data cache to the point of coherency wherever the GIC
+  is about to read memory the OS has written: new ITS commands, the
+  tables they refer to, the LPI property table.
+- It traps SMCs to keep the entry points of PSCI CPU_ON and CPU_SUSPEND,
+  so that cores come back at EL1 under the shim, and checks the entry
+  point of CPU_ON. SDEI and FFA_SECONDARY_EP_REGISTER, which would make
+  TF-A enter EL2 outside the shim, return NOT_SUPPORTED.
+- It offers a few vendor hypervisor calls (SMCCC): revision, make the
+  firmware volume read-only for EL1 and EL0, status.
+- On an internal error, or when an ITS has not processed a command for
+  10 seconds, it resets the board with a record that the next boot
+  reports; that boot runs without the shim.
+
+Otherwise it returns at EL2 and changes nothing. A later patch calls it
+from PlatformLib. ItsShim-en.md describes the design, the reason for
+each choice with references, and the board tests.
+
+Add the library class, the HOB GUID through which SEC tells the DXE
+drivers about the shim, and the values of ItsShimMode (VarStoreData.h).

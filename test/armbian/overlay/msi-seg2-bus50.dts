@@ -1,0 +1,8 @@
+/* rk3588-its-shim-doorbell DeviceID 实验：把段 2（pcie@fe170000）的总线号从 0x20-0x2f 挪到 0x50-0x5f，msi-map 跟着改成恒等映射。
+   DeviceID 若等于原样 RID，ITS 收到 0x5100，中断照常；若控制器把 RID[15:12] 换成段号，ITS 收到 0x2100，中断断开。 */
+/dts-v1/;
+/plugin/;
+&{/pcie@fe170000} {
+	bus-range = <0x50 0x5f>;
+	msi-map = <0x5000 &its0 0x5000 0x1000>;
+};

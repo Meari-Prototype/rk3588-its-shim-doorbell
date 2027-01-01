@@ -1,0 +1,24 @@
+Licensing for rk3588-its-shim-doorbell
+
+This repository contains firmware patches, source mirrors, documentation, and
+verification scripts targeting different upstream projects. Each part is
+licensed to match its respective upstream license:
+
+- EDK2 / edk2-rk3588 patches and source files (`its-shim/src/`,
+  `its-shim/series/`, `doorbell/src/edk2-rockchip/`,
+  `doorbell/src/edk2-patches/`, `doorbell/src/build.sh`):
+  BSD-2-Clause-Patent (see `LICENSES/BSD-2-Clause-Patent.txt`).
+
+- Arm Trusted Firmware (TF-A) patches and source files
+  (`doorbell/src/arm-trusted-firmware/`,
+  `doorbell/src/arm-trusted-firmware-patches/`):
+  BSD-3-Clause (see `LICENSES/BSD-3-Clause.txt`).
+
+- Repository documentation, notes, build/helper scripts, and test tools
+  (`README.md`, `doorbell/README.md`, `its-shim/README.md`, `notes/`,
+  `doorbell/scripts/`, `its-shim/scripts/`, `test/`):
+  MIT License (see `LICENSES/MIT.txt`).
+
+Where a file carries an explicit `SPDX-License-Identifier` header, that header
+takes precedence. Bilingual documentation variants and upstream source mirrors
+follow the license of their respective directories listed above.

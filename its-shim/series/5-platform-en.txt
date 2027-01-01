@@ -1,0 +1,23 @@
+Silicon/RK3588: Install the GIC ITS shim from PlatformLib
+
+ArmPlatformInitialize() calls ItsShimInstall() on the primary core
+before the MMU is turned on. ArmPlatformGetVirtualMemoryMap() publishes
+the shim HOB in every boot and, while the shim runs or holds the record
+of a panic for this boot to report, carves its 256 KB at 0x08000000 out
+of the RAM below OP-TEE as a reserved region.
+
+Static assertions keep the OP-TEE base and size and the DRAM bank limit
+in step with ItsShimLib.h, which validates the DRAM banks with the same
+rules, and the TF-A region uses RK3588_TFA_SIZE.
+
+The shim is disabled by default.
+
+Tested on a Radxa ROCK 5T (16 GB) with an open TF-A v2.15.0 snapshot and
+v2.16.0 and with rkbin v1.56 BL31: Armbian (device tree, kernel with the
+3588001 workaround), Debian 6.12 booted with ACPI, and Windows 11
+(26100), with the NVMe drive and both RTL8125 actually using MSI/MSI-X
+through the ITS (on Windows with rtw89win 0.0.12.22, the RTL8852BE
+skips its message-signaled interrupt resource and stays on INTx); CPU
+hotplug, PSCI error paths, MSI affinity stress, the watchdog and panic
+paths, and the shim disabled. ItsShim-en.md, section 13, has the
+details.

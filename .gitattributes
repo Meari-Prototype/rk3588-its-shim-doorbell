@@ -1,0 +1,19 @@
+# 统一各平台检出与提交的行尾规则：
+# - shell / Python / 文档 / 文本 / C 源码与 Makefile 默认使用 LF，避免开发板 Armbian 上执行脚本时因 CRLF 报错。
+# - PowerShell 脚本使用带 UTF-8 BOM 的 CRLF，兼容 Windows PowerShell 5.1 与 PowerShell 7。
+# - UEFI Shell 脚本（.nsh）使用 CRLF。
+# - 补丁文件与上游 EDK2 源码镜像保留原始行尾，不作转换（EDK2 补丁使用 git am --keep-cr 应用）。
+* -text
+
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.dts text eol=lf
+*.ps1 text eol=crlf
+*.nsh text eol=crlf
+*.patch -text
+
+# 保留上游 EDK2 源码镜像原始行尾，不作换行转换
+doorbell/src/edk2-rockchip/** -text
+its-shim/src/** -text

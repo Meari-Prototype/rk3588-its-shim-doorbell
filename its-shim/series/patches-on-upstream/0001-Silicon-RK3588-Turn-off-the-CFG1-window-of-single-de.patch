@@ -1,0 +1,254 @@
+From 9af4153bf4f8f8a3dd2c42e456867cccf04a186d Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:20:09 +0000
+Subject: [PATCH 1/5] Silicon/RK3588: Turn off the CFG1 window of single-device
+ PCIe segments
+
+In the ACPI PCIe ECAM compatibility mode "Single Device", the MCFG
+describes each segment that is not ECAM compliant with a single bus at
+base + 0x8000, and the OS scans 32 devices on it, 32 KB apart. Its
+device 0 is device 1 of bus 1 in the CFG0 window (iATU region 0), where
+the endpoint answers, and its devices 1-30 fall where no iATU region
+translates. Its device 31 is at base + 1 MB, where the CFG1 window (iATU
+region 1, bus 2 and above) starts, so that access goes out as a Type 1
+configuration request to the endpoint.
+
+An endpoint must handle a Type 1 request as Unsupported Request. The
+NVMe and Wi-Fi controllers on the ROCK 5T do, but the RTL8125 returns
+some of its registers instead (the vendor and device IDs read back are
+bytes of its MAC address), and Windows adds a device that does not exist
+whenever it scans the bus again, for example on a device rescan or a
+resume from hibernation.
+
+Nothing can reach a second bus in this mode, so turn off iATU region 1
+of those segments at ExitBootServices, for the controllers the host
+bridge library brought up (the DBI of the others may not be clocked).
+The OS's device 31 then reads all ones like its devices 1-30.
+
+Move the iATU register definitions from PciHostBridgeInit.c to
+Rk3588Pcie.h so that AcpiPlatformDxe can use them.
+
+Tested on a ROCK 5T with Windows 11: a device rescan no longer adds the
+device. Resume from hibernation was not repeated with this change.
+---
+ .../Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c | 84 +++++++++++++++++++
+ .../AcpiPlatformDxe/AcpiPlatformDxe.inf       |  2 +
+ .../RK3588/Include/Library/Rk3588Pcie.h       | 21 +++++
+ .../PciHostBridgeInit.c                       | 18 +---
+ 4 files changed, 108 insertions(+), 17 deletions(-)
+
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c
+index 683c780..2e73113 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c
+@@ -13,12 +13,14 @@
+ #include <Protocol/ExitBootServicesOsNotify.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/NonDiscoverableDevice.h>
++#include <Protocol/PciRootBridgeIo.h>
+ #include <Library/AcpiLib.h>
+ #include <AcpiHelperMacros.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/DevicePathLib.h>
++#include <Library/IoLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiLib.h>
+@@ -34,6 +36,12 @@ STATIC EFI_ACPI_DESCRIPTION_HEADER  *mDsdtTable;
+ 
+ STATIC BOOLEAN  mIsSdmmcBoot = FALSE;
+ 
++//
++// PCIe segments whose controller the host bridge library brought up (it
++// makes a root bridge for each), found at EndOfDxe.
++//
++STATIC UINT32  mPcieInitializedSegments = 0;
++
+ #define SDT_PATTERN_LEN  (AML_NAME_SEG_SIZE + 1)
+ 
+ //
+@@ -147,6 +155,36 @@ AcpiDsdtFixupStatus (
+   }
+ }
+ 
++/**
++  Find the PCIe segments that have a root bridge.
++**/
++STATIC
++VOID
++GetInitializedPcieSegments (
++  VOID
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_HANDLE                       *Handles;
++  UINTN                            Count;
++  UINTN                            Index;
++  EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL  *RootBridgeIo;
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPciRootBridgeIoProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiPciRootBridgeIoProtocolGuid, (VOID **)&RootBridgeIo);
++    if (!EFI_ERROR (Status) && (RootBridgeIo->SegmentNumber < NUM_PCIE_CONTROLLER)) {
++      mPcieInitializedSegments |= 1U << RootBridgeIo->SegmentNumber;
++    }
++  }
++
++  FreePool (Handles);
++}
++
+ STATIC
+ VOID
+ EFIAPI
+@@ -170,6 +208,8 @@ NotifyEndOfDxeEvent (
+     return;
+   }
+ 
++  GetInitializedPcieSegments ();
++
+   Status = LocateAndInstallAcpiFromFvConditional (&mAcpiTableFile, NULL);
+   if (EFI_ERROR (Status)) {
+     DEBUG ((
+@@ -204,6 +244,47 @@ NotifyEndOfDxeEvent (
+   mAcpiSdtProtocol->Close (TableHandle);
+ }
+ 
++/**
++  Turn off the CFG1 window (iATU region 1: bus 2 and above) of a segment
++  the MCFG describes with the device offset and a single bus.
++
++  The OS scans 32 devices of that bus, its device d at base + 0x8000 +
++  d * 32 KB. Its device 0 is device 1 of bus 1 in the CFG0 window (iATU
++  region 0, 64 KB: devices 0 and 1 of bus 1), where the endpoint answers;
++  its devices 1-30 are devices 2-31 of bus 1, which no iATU region covers;
++  its device 31 is at base + 1 MB, where the CFG1 window starts (bus 2,
++  device 0), so that access goes out as a Type 1 configuration request to
++  the endpoint.
++  An endpoint must handle a Type 1 request as Unsupported Request (PCIe
++  Base Specification, Configuration Request Routing Rules), and the NVMe
++  and Wi-Fi controllers on this board do; the RTL8125 returns some of its
++  registers instead (the vendor and device IDs read back are bytes of its
++  MAC address), and the OS adds a device that does not exist whenever it
++  scans the bus again (device rescan, resume from hibernation). The OS
++  can't reach a second bus in this mode, so nothing needs CFG1 after boot:
++  without it, the OS's device 31 reads all ones like its devices 1-30.
++
++  Only for controllers the host bridge library brought up: the DBI of the
++  others may not be clocked. Called at ExitBootServices: no allocation.
++
++  @param[in]  Segment  The PCIe segment.
++**/
++STATIC
++VOID
++PcieHideCfg1Window (
++  IN UINTN  Segment
++  )
++{
++  if ((mPcieInitializedSegments & (1U << Segment)) == 0) {
++    return;
++  }
++
++  MmioAnd32 (
++    PCIE_DBI_BASE (Segment) + IATU_REGION_CTRL_OUTBOUND (1) + IATU_REGION_CTRL_2_OFF,
++    (UINT32)~IATU_ENABLE
++    );
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -375,6 +456,9 @@ AcpiFixupPcieEcam (
+         ((PcdGet32 (PcdPcieEcamCompliantSegmentsMask) & (1 << Index)) == 0))
+     {
+       McfgTable->ConfigSpaces[0][Index].BaseAddress += 0x8000;
++      if (!McfgSplitConfigSpaces) {
++        PcieHideCfg1Window (Index);
++      }
+     }
+   }
+ 
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf
+index c5ef62c..db0ceca 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf
+@@ -32,6 +32,7 @@
+   BaseMemoryLib
+   DebugLib
+   DevicePathLib
++  IoLib
+   MemoryAllocationLib
+   UefiBootServicesTableLib
+   UefiLib
+@@ -43,6 +44,7 @@
+ 
+ [Protocols]
+   gEdkiiNonDiscoverableDeviceProtocolGuid
++  gEfiPciRootBridgeIoProtocolGuid
+   gEfiAcpiSdtProtocolGuid
+   gEfiLoadedImageProtocolGuid
+   gExitBootServicesOsNotifyProtocolGuid
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Include/Library/Rk3588Pcie.h b/edk2-rockchip/Silicon/Rockchip/RK3588/Include/Library/Rk3588Pcie.h
+index 062d2aa..f7b7068 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Include/Library/Rk3588Pcie.h
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Include/Library/Rk3588Pcie.h
+@@ -90,4 +90,25 @@ PciePinmuxInit (
+ #define PCIE_BUS_LIMIT(Segment)        (PCIE_BUS_BASE (Segment) + PCIE_BUS_COUNT - 1)
+ #define PCIE_BUS_BASE_OFFSET(Segment)  (PCIE_BUS_BASE (Segment) * SIZE_1MB)
+ 
++//
++// DesignWare iATU, unrolled register space in the DBI: the registers of
++// region n at 0x300000 + n * 0x200 (outbound), + 0x100 (inbound).
++//
++#define ATU_CAP_BASE                  0x300000
++#define IATU_REGION_CTRL_OUTBOUND(n)  (ATU_CAP_BASE + ((n) << 9))
++#define IATU_REGION_CTRL_INBOUND(n)   (ATU_CAP_BASE + ((n) << 9) + 0x100)
++#define IATU_REGION_CTRL_1_OFF        0x000
++#define  IATU_TYPE_MEM                0
++#define  IATU_TYPE_IO                 2
++#define  IATU_TYPE_CFG0               4
++#define  IATU_TYPE_CFG1               5
++#define IATU_REGION_CTRL_2_OFF        0x004
++#define  IATU_ENABLE                  BIT31
++#define  IATU_CFG_SHIFT_MODE          BIT28
++#define IATU_LWR_BASE_ADDR_OFF        0x008
++#define IATU_UPPER_BASE_ADDR_OFF      0x00C
++#define IATU_LIMIT_ADDR_OFF           0x010
++#define IATU_LWR_TARGET_ADDR_OFF      0x014
++#define IATU_UPPER_TARGET_ADDR_OFF    0x018
++
+ #endif
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/Rk3588PciHostBridgeLib/PciHostBridgeInit.c b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/Rk3588PciHostBridgeLib/PciHostBridgeInit.c
+index 9ed326e..2a156a6 100755
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Library/Rk3588PciHostBridgeLib/PciHostBridgeInit.c
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Library/Rk3588PciHostBridgeLib/PciHostBridgeInit.c
+@@ -73,23 +73,7 @@
+ 
+ #define PCIE_TYPE0_HDR_DBI2_OFFSET  0x100000
+ 
+-/* ATU Registers */
+-#define ATU_CAP_BASE  0x300000
+-#define IATU_REGION_CTRL_OUTBOUND(n)  (ATU_CAP_BASE + ((n) << 9))
+-#define IATU_REGION_CTRL_INBOUND(n)   (ATU_CAP_BASE + ((n) << 9) + 0x100)
+-#define IATU_REGION_CTRL_1_OFF      0x000
+-#define  IATU_TYPE_MEM              0
+-#define  IATU_TYPE_IO               2
+-#define  IATU_TYPE_CFG0             4
+-#define  IATU_TYPE_CFG1             5
+-#define IATU_REGION_CTRL_2_OFF      0x004
+-#define  IATU_ENABLE                BIT31
+-#define  IATU_CFG_SHIFT_MODE        BIT28
+-#define IATU_LWR_BASE_ADDR_OFF      0x008
+-#define IATU_UPPER_BASE_ADDR_OFF    0x00C
+-#define IATU_LIMIT_ADDR_OFF         0x010
+-#define IATU_LWR_TARGET_ADDR_OFF    0x014
+-#define IATU_UPPER_TARGET_ADDR_OFF  0x018
++/* ATU Registers: Rk3588Pcie.h */
+ 
+ BOOLEAN
+ IsPcieNumEnabled (

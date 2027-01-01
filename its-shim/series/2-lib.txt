@@ -1,0 +1,31 @@
+Silicon/RK3588：加入 ItsShimLib，GIC-600 ITS 的 EL2 垫片
+
+（中文版；提交用的英文版是 2-lib-en.txt，两者内容对应。）
+
+RK3588 的 GIC-600 ITS 和 Redistributor 访问它们的表（命令队列、设备表与
+集合表、ITT、LPI 属性表与挂起表）时不窥探 CPU 缓存（Rockchip 勘误
+3588001）。Linux 有对应处理（ROCKCHIP_ERRATUM_3588001）。按 ACPI 的描述
+把 GIC 当作缓存一致来编程的 OS 无法使用 LPI，因此 ACPI 表中不包含 ITS，PCIe
+设备只能用 INTx。
+
+ItsShimLib 在 SEC 里由主核调用，此时在 EL2、MMU 关闭。当变量 ItsShimMode
+启用它时，它常驻 EL2，占用 OP-TEE 下方 256 KB 内存（0x08000000），并让
+其余固件和 OS 在恒等映射的 stage 2 下运行于 EL1：
+
+- 截获两个 ITS 控制帧和八个 Redistributor RD_base 帧各自的第一个 4 KB
+  页，把各表的基址寄存器设为 Non-shareable、Non-cacheable（读回的是 OS
+  写入的值），并在 GIC 即将读取 OS 写过的内存之前，把数据缓存清到一致点：
+  新的 ITS 命令、命令引用的表、LPI 属性表。
+- 截获 SMC，记下 PSCI CPU_ON 与 CPU_SUSPEND 的入口，使核回来时仍在垫片
+  之下的 EL1，并检查 CPU_ON 的入口。SDEI 和 FFA_SECONDARY_EP_REGISTER
+  会让 TF-A 绕开垫片直接进 EL2，这两类调用返回 NOT_SUPPORTED。
+- 提供几个厂商自定义的 hypervisor 调用（SMCCC）：版本号、把固件卷设为
+  EL1/EL0 只读、状态查询。
+- 内部出错，或某个 ITS 10 秒没有处理命令时，复位整板并留下记录，下一次
+  启动报告这条记录，并在那次启动中不安装垫片。
+
+未启用时它直接返回 EL2，不做任何改动。由后面的补丁从 PlatformLib 调用。
+ItsShim-en.md 说明设计、每个选择的理由与出处，以及板上测试。
+
+同时加入库类、SEC 向 DXE 驱动通报垫片情况所用的 HOB GUID，以及
+ItsShimMode 的取值（VarStoreData.h）。

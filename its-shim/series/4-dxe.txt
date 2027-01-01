@@ -1,0 +1,17 @@
+Silicon/RK3588：加入 GIC ITS 垫片的设置项与状态
+
+（中文版；提交用的英文版是 4-dxe-en.txt，两者内容对应。）
+
+加入设置项"GIC ITS for MSI (EL2 shim, experimental)"（变量
+ItsShimMode，默认关闭：PcdItsShimModeDefault），选项为关闭、开启、仅下
+次启动；开启和仅下次启动另各有一个带诊断的选项。SEC 读过之后，RK3588Dxe
+把"仅下次启动"改回关闭，这样一次失败的启动之后，下一次会在没有垫片的情
+况下启动；SEC 不接受的取值也由 RK3588Dxe 改回默认值。
+
+RK3588Dxe 还：
+- 发布易失变量 ItsShimStatus：这次启动垫片是否在运行，没有的话是什么原
+  因（按 SEC 的判断）；
+- 把结束了上一次启动的垫片 panic 写进调试日志和易失变量
+  ItsShimLastPanic；
+- 在 ExitBootServices 时请垫片把固件卷（垫片的 EL2 代码就在里面运行）设
+  为 EL1 和 EL0 只读、不可执行。

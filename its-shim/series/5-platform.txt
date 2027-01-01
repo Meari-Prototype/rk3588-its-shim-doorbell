@@ -1,0 +1,20 @@
+Silicon/RK3588：从 PlatformLib 安装 GIC ITS 垫片
+
+（中文版；提交用的英文版是 5-platform-en.txt，两者内容对应。）
+
+ArmPlatformInitialize() 在 MMU 打开之前由主核调用 ItsShimInstall()。
+ArmPlatformGetVirtualMemoryMap() 每次启动都发布垫片 HOB；在垫片运行时，
+或垫片保留着一条待本次启动报告的 panic 记录时，把它在 0x08000000 的
+256 KB 从 OP-TEE 下方的内存里划出来，作为保留区。
+
+静态断言保证 OP-TEE 的基址和大小、DRAM 区段数上限与 ItsShimLib.h 一致
+（垫片按同样的规则校验 DRAM 区段）；TF-A 区域改用 RK3588_TFA_SIZE。
+
+垫片默认关闭。
+
+测试环境：Radxa ROCK 5T（16 GB），open TF-A v2.15.0 快照与 v2.16.0，以及
+rkbin v1.56 BL31；系统有 Armbian（设备树，内核带 3588001 处理）、以 ACPI
+启动的 Debian 6.12、Windows 11（26100）；NVMe 与两块 RTL8125 实际经 ITS 使用
+MSI/MSI-X（RTL8852BE 在 Windows rtw89win 0.0.12.22 下跳过消息中断资源，实际
+仍使用线中断）。测了 CPU 热插拔、PSCI 错误路径、MSI 亲和迁移压力、看门狗与
+panic 路径，以及垫片关闭的情况。详见 ItsShim-en.md 第 13 节。

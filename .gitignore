@@ -1,0 +1,69 @@
+# 日志、截图与内核转储
+/logs/
+*.log
+*.dmp
+*.DMP
+*.etl
+*.evtx
+*.pcap
+*.pcapng
+*.raw
+*.dump
+
+# 本地临时文件与符号缓存
+/tmp/
+/symcache/
+
+# 构建产物与编译中间文件
+/out/
+/doorbell/out/
+/its-shim/out/
+*.img
+*.itb
+*.Fv
+*.fv
+*.rom
+*.bin
+*.elf
+*.map
+*.lst
+*.dtbo
+*.aarch64
+*.o
+*.obj
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+
+# 测试脚本运行时生成的备份与输出
+/test/armbian/out/
+/test/armbian/result-*/
+*-backup.json
+*-backup-*.json
+nvme-irq-affinity.orig.json
+s4-probe-state.json
+msi-status.csv
+acpi/
+
+# 私钥、凭据与本地环境配置
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+id_ed25519*
+.env
+.env.*
+
+# Python 与编辑器/操作系统残留
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~

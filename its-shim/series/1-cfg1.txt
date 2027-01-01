@@ -1,0 +1,25 @@
+Silicon/RK3588：关闭单设备 PCIe 段的 CFG1 窗口
+
+（中文版；提交用的英文版是 1-cfg1-en.txt，两者内容对应。）
+
+在 ACPI PCIe ECAM 兼容模式"Single Device"下，MCFG 把每个不符合 ECAM
+的段描述成只有一条总线、基址加 0x8000，OS 在这条总线上按 32 KB 间隔扫
+32 个设备。它的设备 0 是 CFG0 窗口（iATU 第 0 区）里总线 1 的设备 1，端
+点在这里应答；设备 1～30 落在没有任何 iATU 区翻译的地方；设备 31 在基址
+加 1 MB 处，正是 CFG1 窗口（iATU 第 1 区，总线 2 及以上）的起点，因此这
+次访问会以 Type 1 配置请求发给端点。
+
+端点必须把 Type 1 请求当作 Unsupported Request 处理。ROCK 5T 上的 NVMe
+和 Wi-Fi 控制器都是这样，但 RTL8125 会回它自己的一部分寄存器（读回的厂
+商号和设备号是它 MAC 地址的字节），Windows 每次重新扫描总线（例如
+设备重扫、休眠恢复）都会多出一个并不存在的设备。
+
+这种模式下无法到达第二条总线，因此在 ExitBootServices 时关闭这些段
+的 iATU 第 1 区；仅处理主桥库已初始化的控制器（其它控制器的 DBI 可能
+没有时钟）。之后 OS 的设备 31 和设备 1～30 一样读到全 1。
+
+把 iATU 寄存器定义从 PciHostBridgeInit.c 移到 Rk3588Pcie.h，供
+AcpiPlatformDxe 使用。
+
+在 ROCK 5T 上以 Windows 11 实测：设备重扫不再多出该设备。休眠恢复在
+本改动之后未再测试。

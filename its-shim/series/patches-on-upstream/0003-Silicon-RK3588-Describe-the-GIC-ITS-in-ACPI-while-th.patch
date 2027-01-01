@@ -1,0 +1,588 @@
+From 4744468cef7c9868c60813ae428e3b55da02ad58 Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:20:09 +0000
+Subject: [PATCH 3/5] Silicon/RK3588: Describe the GIC ITS in ACPI while the
+ EL2 shim runs
+
+When the HOB from ItsShimLib says that the shim is active, and the
+firmware runs at EL1 with the shim's memory in place, AcpiPlatformDxe:
+
+- adds the GIC ITS structures of ITS0 and ITS1 to the MADT,
+- installs an IORT (revision 0) that maps the requester IDs of each PCIe
+  root complex to its ITS (ITS0 for segments 2-4, ITS1 for 0 and 1),
+- clears "MSI not supported" in the FADT.
+
+The ITS tells devices apart by requester ID, so in the PCIe ECAM
+compatibility mode NXPMX6, where the segments would share bus numbers,
+Single Device is used instead. In Single Device mode the OS reaches the
+endpoint through device 1 (base + 0x8000) while the endpoint captures
+the bus and device number of the configuration writes it gets, so the
+IORT maps the requester IDs the OS sees (B:00.f) to those the endpoint
+uses (B:01.f).
+
+Without the shim, the tables do not change.
+---
+ .../Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c | 472 ++++++++++++++++++
+ .../AcpiPlatformDxe/AcpiPlatformDxe.inf       |   4 +
+ 2 files changed, 476 insertions(+)
+
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c
+index 2e73113..0276a23 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.c
+@@ -10,17 +10,22 @@
+  **/
+ 
+ #include <IndustryStandard/AcpiAml.h>
++#include <IndustryStandard/IoRemappingTable.h>
++#include <Protocol/AcpiTable.h>
+ #include <Protocol/ExitBootServicesOsNotify.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/NonDiscoverableDevice.h>
+ #include <Protocol/PciRootBridgeIo.h>
+ #include <Library/AcpiLib.h>
++#include <Library/ArmLib.h>
+ #include <AcpiHelperMacros.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/DevicePathLib.h>
++#include <Library/HobLib.h>
+ #include <Library/IoLib.h>
++#include <Library/ItsShimLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiLib.h>
+@@ -35,6 +40,7 @@ STATIC EFI_ACPI_SDT_PROTOCOL        *mAcpiSdtProtocol;
+ STATIC EFI_ACPI_DESCRIPTION_HEADER  *mDsdtTable;
+ 
+ STATIC BOOLEAN  mIsSdmmcBoot = FALSE;
++STATIC BOOLEAN  mItsShimActive = FALSE;
+ 
+ //
+ // PCIe segments whose controller the host bridge library brought up (it
+@@ -155,6 +161,458 @@ AcpiDsdtFixupStatus (
+   }
+ }
+ 
++//
++// GIC ITS behind the EL2 shim (see ItsShimLib.h).
++//
++#pragma pack(1)
++
++typedef struct {
++  EFI_ACPI_6_0_IO_REMAPPING_ITS_NODE    Node;
++  UINT32                                Identifier;
++} RK3588_IORT_ITS_NODE;
++
++//
++// Root complex node as defined for IORT revision 0 (32 bytes before the ID
++// mappings). EFI_ACPI_6_0_IO_REMAPPING_RC_NODE has the later layout.
++//
++typedef struct {
++  EFI_ACPI_6_0_IO_REMAPPING_NODE        Node;
++  UINT32                                CacheCoherent;
++  UINT8                                 AllocationHints;
++  UINT16                                Reserved;
++  UINT8                                 MemoryAccessFlags;
++  UINT32                                AtsAttribute;
++  UINT32                                PciSegmentNumber;
++  EFI_ACPI_6_0_IO_REMAPPING_ID_TABLE    IdMap;
++} RK3588_IORT_RC_NODE;
++
++typedef struct {
++  EFI_ACPI_6_0_IO_REMAPPING_TABLE    Header;
++  RK3588_IORT_ITS_NODE               Its[2];
++  RK3588_IORT_RC_NODE                Rc[NUM_PCIE_CONTROLLER];
++} RK3588_IORT;
++
++STATIC_ASSERT (OFFSET_OF (RK3588_IORT_RC_NODE, IdMap) == 32, "IORT rev 0 root complex node");
++
++#pragma pack()
++
++STATIC CONST UINT64  mGicItsBase[] = {
++  RK3588_GIC_ITS0_BASE,
++  RK3588_GIC_ITS1_BASE
++};
++
++/**
++  Tell whether the GIC ITS shim runs at EL2: SEC says so in its HOB (it
++  installed the shim and reserved its memory), the firmware runs at EL1,
++  and the shim memory holds the signature the shim writes when it
++  installs.
++
++  @retval TRUE   The shim is active.
++  @retval FALSE  The shim is not active.
++**/
++STATIC
++BOOLEAN
++IsItsShimActive (
++  VOID
++  )
++{
++  VOID                     *Hob;
++  CONST ITS_SHIM_HOB_DATA  *Data;
++
++  Hob = GetFirstGuidHob (&gRK3588ItsShimHobGuid);
++  if ((Hob == NULL) || (GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (ITS_SHIM_HOB_DATA))) {
++    return FALSE;
++  }
++
++  Data = GET_GUID_HOB_DATA (Hob);
++  if (((Data->Flags & ITS_SHIM_HOB_ACTIVE) == 0) || (ArmReadCurrentEL () != AARCH64_EL1)) {
++    return FALSE;
++  }
++
++  return *(volatile UINT64 *)(UINTN)ITS_SHIM_BASE == ITS_SHIM_SIGNATURE;
++}
++
++/**
++  Tell whether every DeviceID the IORT can produce fits in the DeviceID
++  width of the ITS it goes to (GITS_TYPER.Devbits [17:13], number of bits
++  minus one).
++**/
++STATIC
++BOOLEAN
++AcpiItsDeviceIdsFit (
++  VOID
++  )
++{
++  UINT64  Typer;
++  UINT32  Devbits;
++  UINT32  MaxId;
++  UINTN   Index;
++
++  for (Index = 0; Index < ARRAY_SIZE (mGicItsBase); Index++) {
++    Typer   = MmioRead64 (mGicItsBase[Index] + 0x0008);
++    Devbits = (UINT32)((Typer >> 13) & 0x1F) + 1;
++    //
++    // ITS1 serves segments 0-1, ITS0 segments 2-4 (AcpiInstallIort()).
++    //
++    MaxId = (UINT32)((PCIE_BUS_LIMIT ((Index == 1) ? 1 : NUM_PCIE_CONTROLLER - 1) << 8) | 0xFF);
++    if ((Devbits < 32) && ((MaxId >> Devbits) != 0)) {
++      DEBUG ((
++        DEBUG_ERROR,
++        "AcpiPlatform: ITS%u has %u DeviceID bits, DeviceID 0x%x needs more; ITS not described\n",
++        Index,
++        Devbits,
++        MaxId
++        ));
++      return FALSE;
++    }
++  }
++
++  return TRUE;
++}
++
++/**
++  Install an IORT that routes the requester IDs of every PCIe segment to
++  its ITS.
++
++  @param[in]  AcpiTableProtocol  The ACPI table protocol.
++  @param[out] TableKey           Key of the installed table.
++
++  @retval EFI_SUCCESS          The IORT was installed.
++  @retval EFI_ALREADY_STARTED  There already is an IORT.
++  @retval Others               The IORT was not installed.
++**/
++STATIC
++EFI_STATUS
++AcpiInstallIort (
++  IN  EFI_ACPI_TABLE_PROTOCOL  *AcpiTableProtocol,
++  OUT UINTN                    *TableKey
++  )
++{
++  EFI_STATUS                   Status;
++  EFI_ACPI_DESCRIPTION_HEADER  *Table;
++  RK3588_IORT                  *Iort;
++  UINTN                        Index;
++  UINTN                        Key;
++
++  Index  = 0;
++  Status = AcpiLocateTableBySignature (
++             mAcpiSdtProtocol,
++             EFI_ACPI_6_2_IO_REMAPPING_TABLE_SIGNATURE,
++             &Index,
++             &Table,
++             &Key
++             );
++  if (!EFI_ERROR (Status)) {
++    return EFI_ALREADY_STARTED;
++  }
++
++  //
++  // Take the OEM fields from the MADT.
++  //
++  Index  = 0;
++  Status = AcpiLocateTableBySignature (
++             mAcpiSdtProtocol,
++             EFI_ACPI_6_0_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE,
++             &Index,
++             &Table,
++             &Key
++             );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Iort = AllocateZeroPool (sizeof (RK3588_IORT));
++  if (Iort == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Iort->Header.Header.Signature       = EFI_ACPI_6_2_IO_REMAPPING_TABLE_SIGNATURE;
++  Iort->Header.Header.Length          = sizeof (RK3588_IORT);
++  Iort->Header.Header.Revision        = EFI_ACPI_IO_REMAPPING_TABLE_REVISION_00;
++  CopyMem (Iort->Header.Header.OemId, Table->OemId, sizeof (Iort->Header.Header.OemId));
++  Iort->Header.Header.OemTableId      = Table->OemTableId;
++  Iort->Header.Header.OemRevision     = Table->OemRevision;
++  Iort->Header.Header.CreatorId       = Table->CreatorId;
++  Iort->Header.Header.CreatorRevision = Table->CreatorRevision;
++  Iort->Header.NumNodes               = ARRAY_SIZE (Iort->Its) + ARRAY_SIZE (Iort->Rc);
++  Iort->Header.NodeOffset             = OFFSET_OF (RK3588_IORT, Its);
++
++  for (Index = 0; Index < ARRAY_SIZE (Iort->Its); Index++) {
++    Iort->Its[Index].Node.Node.Type         = EFI_ACPI_IORT_TYPE_ITS_GROUP;
++    Iort->Its[Index].Node.Node.Length       = sizeof (RK3588_IORT_ITS_NODE);
++    Iort->Its[Index].Node.NumItsIdentifiers = 1;
++    Iort->Its[Index].Identifier             = (UINT32)Index;    // GicItsId in the MADT
++  }
++
++  //
++  // The requester ID reaches the ITS unchanged as the DeviceID. Segments
++  // 0-1 (PCIe 3.0) use ITS1 and segments 2-4 (PCIe 2.0) use ITS0, as in the
++  // RK3588 device tree. Each segment has its own bus range (Rk3588Pcie.h),
++  // so the IDs don't overlap on an ITS. AcpiFixupPcieEcam() narrows the
++  // mapping of a segment whose endpoint the MCFG reaches through device 1.
++  //
++  for (Index = 0; Index < ARRAY_SIZE (Iort->Rc); Index++) {
++    Iort->Rc[Index].Node.Type               = EFI_ACPI_IORT_TYPE_ROOT_COMPLEX;
++    Iort->Rc[Index].Node.Length             = sizeof (RK3588_IORT_RC_NODE);
++    Iort->Rc[Index].Node.NumIdMappings      = 1;
++    Iort->Rc[Index].Node.IdReference        = OFFSET_OF (RK3588_IORT_RC_NODE, IdMap);
++    Iort->Rc[Index].AtsAttribute            = EFI_ACPI_IORT_ROOT_COMPLEX_ATS_UNSUPPORTED;
++    Iort->Rc[Index].PciSegmentNumber        = (UINT32)Index;
++    Iort->Rc[Index].IdMap.InputBase         = (UINT32)(PCIE_BUS_BASE (Index) << 8);
++    Iort->Rc[Index].IdMap.NumIds            = (PCIE_BUS_COUNT << 8) - 1;
++    Iort->Rc[Index].IdMap.OutputBase        = (UINT32)(PCIE_BUS_BASE (Index) << 8);
++    Iort->Rc[Index].IdMap.OutputReference   = (Index < 2) ? OFFSET_OF (RK3588_IORT, Its[1])
++                                                          : OFFSET_OF (RK3588_IORT, Its[0]);
++  }
++
++  AcpiUpdateChecksum ((UINT8 *)Iort, Iort->Header.Header.Length);
++
++  Status = AcpiTableProtocol->InstallAcpiTable (
++                                AcpiTableProtocol,
++                                Iort,
++                                Iort->Header.Header.Length,
++                                TableKey
++                                );
++  FreePool (Iort);
++  return Status;
++}
++
++/**
++  Make the IORT map the requester IDs the OS sees on a segment to those the
++  endpoint really uses, when the MCFG has the OS reach the endpoint through
++  device 1 (single-device ECAM workaround, base + 0x8000, with the iATU in
++  CFG shift mode). The endpoint captures the bus and device number of the
++  configuration writes it gets, so its MSIs carry the requester ID B:01.f
++  while the OS knows it as B:00.f.
++
++  The mapping covers functions 0-7: in this mode the OS sees one bus, and
++  an ARI device with more than 8 functions is not supported.
++
++  @param[in]  Segment  The PCIe segment.
++  @param[in]  Bus      The bus the OS sees the endpoint on.
++**/
++STATIC
++VOID
++AcpiIortMapToDevice1 (
++  IN  UINTN   Segment,
++  IN  UINT32  Bus
++  )
++{
++  EFI_STATUS                   Status;
++  EFI_ACPI_DESCRIPTION_HEADER  *Table;
++  RK3588_IORT                  *Iort;
++  UINTN                        Index;
++  UINTN                        Key;
++
++  Index  = 0;
++  Status = AcpiLocateTableBySignature (
++             mAcpiSdtProtocol,
++             EFI_ACPI_6_2_IO_REMAPPING_TABLE_SIGNATURE,
++             &Index,
++             &Table,
++             &Key
++             );
++  if (EFI_ERROR (Status) || (Table->Length != sizeof (RK3588_IORT)) ||
++      (Segment >= NUM_PCIE_CONTROLLER) || (Bus > 0xFF))
++  {
++    DEBUG ((
++      DEBUG_ERROR,
++      "AcpiPlatform: Couldn't map segment %u to device 1 in the IORT (Status=%r); its MSIs won't work\n",
++      Segment,
++      Status
++      ));
++    return;
++  }
++
++  Iort                               = (RK3588_IORT *)Table;
++  Iort->Rc[Segment].IdMap.InputBase  = Bus << 8;
++  Iort->Rc[Segment].IdMap.NumIds     = 7;                   // functions 0-7
++  Iort->Rc[Segment].IdMap.OutputBase = (Bus << 8) | (1 << 3);
++  AcpiUpdateChecksum ((UINT8 *)Iort, Iort->Header.Header.Length);
++}
++
++/**
++  Install a copy of the MADT with a GIC ITS structure for each ITS
++  appended, in place of the original.
++
++  @retval EFI_SUCCESS          The MADT describes the ITS blocks.
++  @retval EFI_ALREADY_STARTED  The MADT already has GIC ITS structures.
++  @retval Others               The MADT was left unchanged.
++**/
++STATIC
++EFI_STATUS
++AcpiMadtAddGicIts (
++  IN EFI_ACPI_TABLE_PROTOCOL  *AcpiTableProtocol
++  )
++{
++  EFI_STATUS                      Status;
++  EFI_ACPI_DESCRIPTION_HEADER     *Madt;
++  EFI_ACPI_DESCRIPTION_HEADER     *NewMadt;
++  EFI_ACPI_6_0_GIC_ITS_STRUCTURE  *Its;
++  CONST UINT8                     *Entry;
++  CONST UINT8                     *End;
++  UINTN                           Remaining;
++  UINTN                           Index;
++  UINTN                           TableKey;
++  UINTN                           NewTableKey;
++
++  Index  = 0;
++  Status = AcpiLocateTableBySignature (
++             mAcpiSdtProtocol,
++             EFI_ACPI_6_0_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE,
++             &Index,
++             &Madt,
++             &TableKey
++             );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  if (Madt->Length < sizeof (EFI_ACPI_6_0_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER)) {
++    return EFI_VOLUME_CORRUPTED;
++  }
++
++  //
++  // Each interrupt controller structure starts with its Type and Length.
++  //
++  Entry = (CONST UINT8 *)Madt + sizeof (EFI_ACPI_6_0_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER);
++  End   = (CONST UINT8 *)Madt + Madt->Length;
++  while (Entry < End) {
++    Remaining = (UINTN)(End - Entry);
++    if ((Remaining < 2) || (Entry[1] < 2) || (Entry[1] > Remaining)) {
++      return EFI_VOLUME_CORRUPTED;
++    }
++
++    if (Entry[0] == EFI_ACPI_6_0_GIC_ITS) {
++      return EFI_ALREADY_STARTED;
++    }
++
++    Entry += Entry[1];
++  }
++
++  NewMadt = AllocateZeroPool (Madt->Length + sizeof (*Its) * ARRAY_SIZE (mGicItsBase));
++  if (NewMadt == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  CopyMem (NewMadt, Madt, Madt->Length);
++  Its = (EFI_ACPI_6_0_GIC_ITS_STRUCTURE *)((UINT8 *)NewMadt + Madt->Length);
++  for (Index = 0; Index < ARRAY_SIZE (mGicItsBase); Index++) {
++    Its[Index].Type                = EFI_ACPI_6_0_GIC_ITS;
++    Its[Index].Length              = sizeof (EFI_ACPI_6_0_GIC_ITS_STRUCTURE);
++    Its[Index].GicItsId            = (UINT32)Index;
++    Its[Index].PhysicalBaseAddress = mGicItsBase[Index];
++  }
++
++  NewMadt->Length += sizeof (*Its) * ARRAY_SIZE (mGicItsBase);
++  AcpiUpdateChecksum ((UINT8 *)NewMadt, NewMadt->Length);
++
++  Status = AcpiTableProtocol->InstallAcpiTable (
++                                AcpiTableProtocol,
++                                NewMadt,
++                                NewMadt->Length,
++                                &NewTableKey
++                                );
++  FreePool (NewMadt);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = AcpiTableProtocol->UninstallAcpiTable (AcpiTableProtocol, TableKey);
++  if (EFI_ERROR (Status)) {
++    AcpiTableProtocol->UninstallAcpiTable (AcpiTableProtocol, NewTableKey);
++    return Status;
++  }
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Clear the FADT "MSI Not Supported" boot architecture flag, now that the
++  MADT describes an MSI controller.
++**/
++STATIC
++VOID
++AcpiFadtClearMsiNotSupported (
++  VOID
++  )
++{
++  EFI_STATUS                                 Status;
++  EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE  *Fadt;
++  UINTN                                      Index;
++  UINTN                                      TableKey;
++
++  Index  = 0;
++  Status = AcpiLocateTableBySignature (
++             mAcpiSdtProtocol,
++             EFI_ACPI_6_3_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE,
++             &Index,
++             (EFI_ACPI_DESCRIPTION_HEADER **)&Fadt,
++             &TableKey
++             );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "AcpiPlatform: Couldn't locate ACPI FADT table! Status=%r\n", Status));
++    return;
++  }
++
++  Fadt->IaPcBootArch &= (UINT16)~EFI_ACPI_6_3_MSI_NOT_SUPPORTED;
++  AcpiUpdateChecksum ((UINT8 *)Fadt, Fadt->Header.Length);
++}
++
++/**
++  Describe the GIC ITS blocks to the OS: IORT, MADT GIC ITS structures and
++  the FADT MSI flag. Only done when the EL2 shim makes the ITS usable.
++
++  An IORT or MADT GIC ITS structures that are already there come from
++  somewhere else and may not match the shim (the device 1 mapping, the ITS
++  identifiers): the ITS is not described then.
++
++  @retval TRUE   The ITS is described.
++  @retval FALSE  It is not, and the OS will use wired interrupts.
++**/
++STATIC
++BOOLEAN
++AcpiDescribeItsShim (
++  VOID
++  )
++{
++  EFI_STATUS               Status;
++  EFI_ACPI_TABLE_PROTOCOL  *AcpiTableProtocol;
++  UINTN                    IortKey;
++
++  if (!AcpiItsDeviceIdsFit ()) {
++    return FALSE;
++  }
++
++  Status = gBS->LocateProtocol (
++                  &gEfiAcpiTableProtocolGuid,
++                  NULL,
++                  (VOID **)&AcpiTableProtocol
++                  );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "AcpiPlatform: Couldn't locate gEfiAcpiTableProtocolGuid! Status=%r\n", Status));
++    return FALSE;
++  }
++
++  IortKey = 0;
++  Status  = AcpiInstallIort (AcpiTableProtocol, &IortKey);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "AcpiPlatform: Couldn't install the IORT. Status=%r\n", Status));
++    return FALSE;
++  }
++
++  Status = AcpiMadtAddGicIts (AcpiTableProtocol);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "AcpiPlatform: Couldn't add the GIC ITS to the MADT. Status=%r\n", Status));
++    AcpiTableProtocol->UninstallAcpiTable (AcpiTableProtocol, IortKey);
++    return FALSE;
++  }
++
++  AcpiFadtClearMsiNotSupported ();
++  DEBUG ((DEBUG_INFO, "AcpiPlatform: GIC ITS described, EL2 shim active\n"));
++  return TRUE;
++}
++
+ /**
+   Find the PCIe segments that have a root bridge.
+ **/
+@@ -219,6 +677,8 @@ NotifyEndOfDxeEvent (
+       ));
+   }
+ 
++  mItsShimActive = IsItsShimActive () && AcpiDescribeItsShim ();
++
+   TableIndex = 0;
+   Status     = AcpiLocateTableBySignature (
+                  mAcpiSdtProtocol,
+@@ -337,6 +797,14 @@ AcpiFixupPcieEcam (
+     }
+   }
+ 
++  if (mItsShimActive && (PcieEcamMode == ACPI_PCIE_ECAM_COMPAT_MODE_NXPMX6)) {
++    //
++    // The ITS tells devices apart by requester ID, so the segments must
++    // keep their distinct bus ranges (see the IORT).
++    //
++    PcieEcamMode = ACPI_PCIE_ECAM_COMPAT_MODE_SINGLE_DEV;
++  }
++
+   switch (PcieEcamMode) {
+     case ACPI_PCIE_ECAM_COMPAT_MODE_NXPMX6:
+       //
+@@ -456,6 +924,10 @@ AcpiFixupPcieEcam (
+         ((PcdGet32 (PcdPcieEcamCompliantSegmentsMask) & (1 << Index)) == 0))
+     {
+       McfgTable->ConfigSpaces[0][Index].BaseAddress += 0x8000;
++      if (mItsShimActive) {
++        AcpiIortMapToDevice1 (Index, McfgTable->ConfigSpaces[0][Index].StartBusNumber);
++      }
++
+       if (!McfgSplitConfigSpaces) {
+         PcieHideCfg1Window (Index);
+       }
+diff --git a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf
+index db0ceca..0f745f5 100644
+--- a/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf
++++ b/edk2-rockchip/Silicon/Rockchip/RK3588/Drivers/AcpiPlatformDxe/AcpiPlatformDxe.inf
+@@ -28,10 +28,12 @@
+ 
+ [LibraryClasses]
+   AcpiLib
++  ArmLib
+   BaseLib
+   BaseMemoryLib
+   DebugLib
+   DevicePathLib
++  HobLib
+   IoLib
+   MemoryAllocationLib
+   UefiBootServicesTableLib
+@@ -39,11 +41,13 @@
+   UefiDriverEntryPoint
+ 
+ [Guids]
++  gRK3588ItsShimHobGuid
+   gEfiEndOfDxeEventGroupGuid
+   gEfiEventReadyToBootGuid
+ 
+ [Protocols]
+   gEdkiiNonDiscoverableDeviceProtocolGuid
++  gEfiAcpiTableProtocolGuid
+   gEfiPciRootBridgeIoProtocolGuid
+   gEfiAcpiSdtProtocolGuid
+   gEfiLoadedImageProtocolGuid

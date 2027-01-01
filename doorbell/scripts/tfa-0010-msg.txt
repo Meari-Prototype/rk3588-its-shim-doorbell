@@ -1,0 +1,92 @@
+feat(rk3588): 新增由 PMU Cortex-M0 转发的 MSI 门铃
+
+RK3588 的 PCIe 设备没有常驻 EL2 的垫片就不能使用 GIC ITS（Rockchip 勘误
+3588001）；PCIe 写入又无法到达 GIC 的寄存器，GICD_SETSPI_NSR 也不能用作
+GICv2m 的 MSI Frame。PCIe 写入能到达 DRAM。
+
+新增一个可选的 SiP 服务（RK3588_MSI_DOORBELL=1，缺省关闭），让非安全世界
+把空闲的 PMU Cortex-M0 用作 MSI 转发者：
+
+- RK_SIP_MSI_DOORBELL_VERSION 返回服务版本（1.5），调用方据此区分不含本服
+  务的 BL31（SMC_UNK）与失败的调用。
+- RK_SIP_MSI_DOORBELL_START（x1：门铃块，x2：槽 0 的 INTID，x3：槽数，
+  x4：槽掩码）仅接受固定的门铃块 0x07fc0000，并检查它是非安全 DRAM、不与
+  任何已启用的 DDR 防火墙区重叠，且所选的每个 INTID 都是 Distributor 能经
+  GICD_SETSPI_NSR 置位（GICD_TYPER.MBIS）的非安全组 1 SPI。第一次成功的调
+  用锁存 INTID 与掩码，此后的调用必须给出相同的值。START 先停止 MCU，再检
+  查 SYSTEM_SRAM 的最后 64 KB（SRAM 防火墙区 7）仍配置为安全区、SYSMEM 防
+  火墙与 BL31 初始化时的读回相符；在 MCU 内核与总线接口保持复位时把 MCU
+  固件复制到该区，在 PMU1SGRF 中设置 MCU 地址重映射并读回，最后写入参数魔
+  数，先释放总线接口、再释放内核，等待 MCU 报告运行。
+- RK_SIP_MSI_DOORBELL_STOP 把 MCU 的时钟恢复为 TRM 复位值（打开门控，
+  hclk_pmu_cm0_root_i 选择 clk_matrix_pmu1_400m_src，关闭自动降频），请
+  MCU 在停止点停止，清除参数魔数，再等待 MCU 报告最终状态（STOPPED、FAULT
+  或 HALTED，都在最后一次访问之后、WFI 之前写入）或在 PMU1GRF_SOC_STS 中
+  显示为睡眠、halt 或锁定（lockup），然后等待其总线接口没有挂起的传输
+  （PMU1GRF_BIU_STS），最后保持复位。限时内无法确认时不复位 MCU，计数并
+  返回 RK_SIP_E_TIMEOUT：调用方须继续预留门铃块，下一次停止再试。
+- RK_SIP_MSI_DOORBELL_SEAL 使此后每一次参数合法的 START 都返回
+  RK_SIP_E_DENIED（参数不合法时仍按参数校验返回），直到 BL31 重新初始化。
+  启动固件作出门铃决定之后、任何第三方代码运行之前调用它，OS 与
+  hypervisor 都不能让 MCU 写固件没有预留的内存。STOP 仍然允许；系统挂起
+  与恢复仍会停止并重新启动原先在运行的 MCU。
+- RK_SIP_MSI_DOORBELL_STATUS 返回运行、SEAL、锁存、停止未确认、恢复失败、
+  复位保持位清不掉、恢复时 MCU 的运行环境无法恢复、START 或恢复时 SYSMEM
+  防火墙与初始化时不符等标志，停止超时与总线空
+  闲超时次数，调试版最近一次读回 SRAM 区 7 的结果，以及（x4～x6 与单独的
+  标志）调试版 BL31 初始化时读回上一次启动留下的区 7 的结果：第一个不符的
+  地址、不符的字数与测试字 0xFF0FF040 的值。缺省不输出运行时日志，启动固件
+  把查询结果记入它发布的状态变量。
+
+门铃块的槽 i 是第 i + 1 页，按 GICv2m Frame 的布局使用，门铃字在页内
+0x40，因此非安全世界可以把它作为仅含一个 SPI 的 GIC MSI Frame 描述给 OS。
+MCU 轮询启用的门铃字；读到非 0 时先把门铃字写回 0 并读回，再把 INTID 写
+入 GICD_SETSPI_NSR。第 0 页是签名、心跳与计数。MCU 访问 GICD 为安全访问
+时，每次写入前检查该 INTID 仍属于非安全组 1。
+
+MCU 的时钟与复位在 PMU1CRU 中，本实现按非安全可写处理，非安全世界可以自
+行释放 MCU。因此 BL31 初始化时把参数无效的 MCU 固件复制到区 7，并把 MCU
+的取指窗口与 SRAM 窗口指向它，第一次 START 之前被释放的 MCU 立即停机（停
+在 WFI 循环中，不访问门铃块与 GICD）；MCU 在启动时与每轮扫描前检查参数魔
+数，魔数无效时报告 HALTED 并停机。停止与初始化仅保持内核复位（对齐 TRM 复位值
+0x2000），不单边复位总线接口，避免运行态重启或恢复后异步桥失步。调试版在初始化时还把区 7 中 MCU 栈以
+下的其余部分清零，在其顶端写入清零标记，并在 START、STOP、挂起、恢复与复
+位时检查区 7，作为 SRAM 防火墙的安全侧读回；清零标记存在且区 7 中仍是本
+镜像时（SRAM 在复位中保持了内容），初始化时先检查上一次启动留下的区 7，结
+果单独报告。发行版不清零，MCU 镜像在两种版本中相同，因此仅凭镜像会把从发
+行版热复位到调试版报告为改动。BL31 初始化时读 CRU_GLB_RST_ST，其 bit8 为
+1 时记录某次全局复位由 PMU1SGRF 的 CRC 校验触发；该位的清除方法没有记载，
+不清除。
+
+BL31 初始化时（secure.c 配置防火墙之后）保存 SYSMEM 防火墙全部寄存器（区、
+主设备权限、使能）的读回；调试版在尝试停止 MCU（失败时先输出 ERROR）之后
+输出这 52 个字，并与 secure.c 的写入值逐项比较，标出不符的寄存器。系统恢
+复时，无论 MCU 挂起前是否在运行，都先保持 MCU 复位，再把防火墙与 MCU 的取
+指、SRAM 重映射（PMU1SGRF con9、con10）同初始化时比对，两者分别处理：防火
+墙不符时按 dsu_restore_early 的做法整组写回，重映射不符时重写重映射，各自
+读回核对；两者都相符时不写任何寄存器。无论 MCU 是否已保持复位都写回。有一
+项不符、且写回后仍不符或没能保持 MCU 复位时，STATUS 置 SRAM_INSECURE，不再
+启动 MCU；没能保持复位时，MCU 停在魔数已清除的状态，不在复位中。只要 MCU
+保持复位，无论比对结果，都重新复制参数无效的固件；两项都相符（或写回后相
+符）时，挂起前在运行的 MCU 随后重新启动。START 的三项检查（BROKEN、区 7、
+防火墙比对）都执行，后两项不符时各输出 ERROR；START 或恢复时防火墙比对不
+符，STATUS 置 FW_MISMATCH。恢复时写回的是初始化时的读回，安全负载此后对防
+火墙的设置会被覆盖，因此 platform.mk 在 RK3588_MSI_DOORBELL=1 而 SPD 不为
+none 时报错。
+
+BL31 初始化时与软复位前清除 PMU1GRF_SOC_CON7 中 MCU 的复位保持位（bit0
+fresetn_pmu_mcu、bit4 hresetn_pmu_mcu_biu），写使能仅覆盖这两位，soc.c
+置位的 bit12、bit13 不变；读回仍有位置位时在 STATUS 中置 RST_HOLD。经
+PSCI SYSTEM_RESET 的全局复位因此复位 MCU。panic 也经过软复位路径：
+msi_doorbell_init 完成之前或 MMU 关闭时，仅清除这两位，不取锁、不延时。
+
+运行时串口由单独的选项 RK3588_MSI_DOORBELL_RUNTIME_LOG 开启（缺省 0，仅能
+与 RK3588_MSI_DOORBELL=1 同用）：开启时 BL31 在运行时保留串口，SiP 调用、
+挂起、恢复与复位中的日志才能输出。该串口与非安全世界共用，两边的输出会
+交错。
+
+MCU 固件（drivers/msi_doorbell/m0）以 arm-none-eabi-gcc 从源码编译，仅当
+RK3588_MSI_DOORBELL=1 时才需要该工具链，固件嵌入 BL31；m0_fw.S 在编译期检
+查镜像大小。系统挂起前与软复位前停止 MCU，恢复时重新启动。软复位路径等锁
+有上限，锁一直被占用时跳过停止，由随后的全局复位复位 MCU。关键诊断与拒绝
+日志的级别不低于 NOTICE，发行版同样输出（运行时日志仍须开启运行时串口）。

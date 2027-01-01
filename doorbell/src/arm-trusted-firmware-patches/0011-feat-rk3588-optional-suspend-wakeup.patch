@@ -1,0 +1,1606 @@
+From 14add9db66484f64cce520065bb9ebe02314228b Mon Sep 17 00:00:00 2001
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 03:35:10 +0000
+Subject: [PATCH] feat(rk3588): add optional suspend/wakeup support for open
+ TF-A
+
+Introduce build-time option RK3588_SUSPEND_WAKEUP (default 0) so
+boards that do not enable it keep identical code generation.
+
+When RK3588_SUSPEND_WAKEUP=1:
+- Handle SIP_SUSPEND_MODE (0x82000003) subcommands with input
+  validation, storing DT sleep_mode_config, wakeup_config, and debug
+  flags while rejecting external rail power-off GPIOs.
+- Accept OS sleep_mode_config=0x4 (RKPM_SLP_ARMOFF_DDRPD = BIT(2)) and
+  execute it in safe ARMPD hardware mode (PMU1_PWR_CON=0x1) when
+  closed-source DDR retraining firmware is absent: keep DDR/PLL/PMU1CRU
+  active, guard PMUSRAM warm-boot 32-bit fields and PMU0IOC
+  GPIO0_A2/A3/B0 mux (Radxa ROCK 5T pinout), fix the PHPCRU index shift
+  in clk_gate_con_save/restore, preserve WDT0 clock gates, keep PD_USB
+  powered unless RKPM_SLP_PMIC_LP (BIT(5)) is requested, check/reset
+  VOP internal sub-power-domains before PD_VOP restore, save/restore
+  GIC-600 ITS across PD_PHP power-down, and clear stale cpuson_flags[]
+  on early core resume and system resume.
+- Skip CRU clock-gate and soft-reset register ranges in pm_pd_regs.c
+  (SCRU_BASE 0x800..0x80c and 0xa00..0xa0c, DSUCRU_BASE 0xa00..0xa0c,
+  PHP_CRU_BASE 0x800 and 0xa00) so domain restore does not overwrite
+  gates managed by clk_gate_con_save/restore() or assert soft resets on
+  kept-alive blocks.
+- When combined with RK3588_MSI_DOORBELL, keep PMU M0 reset and clock
+  state consistent with the MSI doorbell service across suspend/resume.
+- Provide DEBUG-only gated read-only suspend/resume register snapshots
+  (PMU1/TOP/M0/VO1_RES) on always-on blocks.
+---
+ .../common/include/rockchip_sip_svc.h         |    1 +
+ plat/rockchip/common/plat_pm.c                |    7 +
+ .../common/pmusram/cpus_on_fixed_addr.S       |   16 +
+ plat/rockchip/rk3588/drivers/pmu/pm_pd_regs.c |    6 +
+ plat/rockchip/rk3588/drivers/pmu/pmu.c        | 1005 ++++++++++++++++-
+ plat/rockchip/rk3588/drivers/pmu/pmu.h        |   75 ++
+ plat/rockchip/rk3588/plat_sip_calls.c         |    8 +
+ plat/rockchip/rk3588/platform.mk              |   12 +
+ 8 files changed, 1129 insertions(+), 1 deletion(-)
+
+diff --git a/plat/rockchip/common/include/rockchip_sip_svc.h b/plat/rockchip/common/include/rockchip_sip_svc.h
+index 0605117..745dd26 100644
+--- a/plat/rockchip/common/include/rockchip_sip_svc.h
++++ b/plat/rockchip/common/include/rockchip_sip_svc.h
+@@ -11,6 +11,7 @@
+ #define SIP_SVC_CALL_COUNT		0x8200ff00
+ #define SIP_SVC_UID			0x8200ff01
+ #define SIP_SVC_VERSION			0x8200ff03
++#define RK_SIP_SUSPEND_MODE		0x82000003
+ #define RK_SIP_SCMI_AGENT0		0x82000010
+ 
+ /* Rockchip SD/MMC Control Service (for Windows on Arm) */
+diff --git a/plat/rockchip/common/plat_pm.c b/plat/rockchip/common/plat_pm.c
+index 122bc85..43df26d 100644
+--- a/plat/rockchip/common/plat_pm.c
++++ b/plat/rockchip/common/plat_pm.c
+@@ -17,6 +17,10 @@
+ 
+ #include <plat_private.h>
+ 
++#if defined(RK3588_SUSPEND_WAKEUP) && (RK3588_SUSPEND_WAKEUP == 1) && DEBUG
++#include <pmu.h>
++#endif
++
+ /* Macros to read the rk power domain state */
+ #define RK_CORE_PWR_STATE(state) \
+ 	((state)->pwr_domain_state[MPIDR_AFFLVL0])
+@@ -324,6 +328,9 @@ void rockchip_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
+ 
+ 	if (RK_SYSTEM_PWR_STATE(target_state) == PLAT_MAX_OFF_STATE) {
+ 		rockchip_soc_sys_pwr_dm_resume();
++#if defined(RK3588_SUSPEND_WAKEUP) && (RK3588_SUSPEND_WAKEUP == 1) && DEBUG
++		rk3588_suspend_debug_dump_after_resume();
++#endif
+ 		goto comm_finish;
+ 	}
+ 
+diff --git a/plat/rockchip/common/pmusram/cpus_on_fixed_addr.S b/plat/rockchip/common/pmusram/cpus_on_fixed_addr.S
+index 6cea2ea..77ccf36 100644
+--- a/plat/rockchip/common/pmusram/cpus_on_fixed_addr.S
++++ b/plat/rockchip/common/pmusram/cpus_on_fixed_addr.S
+@@ -20,14 +20,30 @@
+ 	.endm
+ 
+ pmusram_entry_func pmu_cpuson_entrypoint
++#if defined(RK3588_SUSPEND_WAKEUP) && (RK3588_SUSPEND_WAKEUP == 1)
++	ldr	x5, =sys_sleep_flag_sram
++#else
+ 	adr	x5, sys_sleep_flag_sram
++#endif
+ 	ldr	w2, [x5, #PSRAM_DT_PM_FLAG]
+ 
+ 	tbz	w2, #PM_WARM_BOOT_SHT, sys_resume_sp
+ 	ldr	x1, =platform_cpu_warmboot
+ 	br	x1
+ sys_resume_sp:
++#if defined(RK3588_SUSPEND_WAKEUP) && (RK3588_SUSPEND_WAKEUP == 1)
++#if DEBUG
++	ldr	w2, [x5, #PSRAM_DT_DDRFLAG]
++	cbz	w2, 1f
++	movz	x0, #(PLAT_RK_UART_BASE & 0xffff)
++	movk	x0, #((PLAT_RK_UART_BASE >> 16) & 0xffff), lsl #16
++	mov	w1, #0x21		/* '!' */
++	str	w1, [x0]
++1:
++#endif
++#else
+ 	adr	x5, sys_sleep_flag_sram
++#endif
+ 	ldr	x1, [x5, #PSRAM_DT_SP]
+ 	mov	sp, x1
+ ddr_resume:
+diff --git a/plat/rockchip/rk3588/drivers/pmu/pm_pd_regs.c b/plat/rockchip/rk3588/drivers/pmu/pm_pd_regs.c
+index 78e8500..3cd83ee 100644
+--- a/plat/rockchip/rk3588/drivers/pmu/pm_pd_regs.c
++++ b/plat/rockchip/rk3588/drivers/pmu/pm_pd_regs.c
+@@ -101,8 +101,10 @@ static struct reg_region qos_reg_rgns[] = {
+ static struct reg_region pd_crypto_reg_rgns[] = {
+ 	/* SECURE CRU */
+ 	REG_REGION(0x300, 0x30c, 4, SCRU_BASE, WMSK_VAL),
++#if !RK3588_SUSPEND_WAKEUP
+ 	REG_REGION(0x800, 0x80c, 4, SCRU_BASE, WMSK_VAL),
+ 	REG_REGION(0xa00, 0xa0c, 4, SCRU_BASE, WMSK_VAL),
++#endif
+ 	REG_REGION(0xd00, 0xd20, 8, SCRU_BASE, 0),
+ 	REG_REGION(0xd04, 0xd24, 8, SCRU_BASE, WMSK_VAL),
+ 
+@@ -144,7 +146,9 @@ static struct reg_region pd_dsu_reg_rgns[] = {
+ 	REG_REGION(0x040, 0x054, 4, DSUCRU_BASE, WMSK_VAL),
+ 	REG_REGION(0x300, 0x31c, 4, DSUCRU_BASE, WMSK_VAL),
+ 	REG_REGION(0x800, 0x80c, 4, DSUCRU_BASE, WMSK_VAL),
++#if !RK3588_SUSPEND_WAKEUP
+ 	REG_REGION(0xa00, 0xa0c, 4, DSUCRU_BASE, WMSK_VAL),
++#endif
+ 	REG_REGION(0xd00, 0xd20, 8, DSUCRU_BASE, 0),
+ 	REG_REGION(0xd04, 0xd24, 8, DSUCRU_BASE, WMSK_VAL),
+ 	REG_REGION(0xf00, 0xf00, 4, DSUCRU_BASE, WMSK_VAL),
+@@ -208,8 +212,10 @@ static struct reg_region pd_php_reg_rgns[] = {
+ 
+ 	/* php_cru */
+ 	REG_REGION(0x200, 0x218, 4, PHP_CRU_BASE, WMSK_VAL),
++#if !RK3588_SUSPEND_WAKEUP
+ 	REG_REGION(0x800, 0x800, 4, PHP_CRU_BASE, WMSK_VAL),
+ 	REG_REGION(0xa00, 0xa00, 4, PHP_CRU_BASE, WMSK_VAL),
++#endif
+ 
+ 	/* pcie3phy_grf_cmn_con0 */
+ 	REG_REGION(0x00, 0x00, 4, PCIE3PHYGRF_BASE, WMSK_VAL),
+diff --git a/plat/rockchip/rk3588/drivers/pmu/pmu.c b/plat/rockchip/rk3588/drivers/pmu/pmu.c
+index 6ad8d24..69179d4 100644
+--- a/plat/rockchip/rk3588/drivers/pmu/pmu.c
++++ b/plat/rockchip/rk3588/drivers/pmu/pmu.c
+@@ -14,6 +14,10 @@
+ #include <drivers/console.h>
+ #include <drivers/delay_timer.h>
+ #include <drivers/ti/uart/uart_16550.h>
++#if RK3588_SUSPEND_WAKEUP
++#include <lib/cpus/aarch64/dsu_def.h>
++#include <lib/spinlock.h>
++#endif
+ #include <lib/mmio.h>
+ #include <plat/common/platform.h>
+ #include <platform_def.h>
+@@ -29,7 +33,11 @@
+ #include <secure.h>
+ #include <soc.h>
+ 
++#if RK3588_SUSPEND_WAKEUP
++#define PSRAM_SP_TOP	((PMUSRAM_BASE + PMUSRAM_RSIZE - 128U) & ~0xfU)
++#else
+ #define PSRAM_SP_TOP	((PMUSRAM_BASE + PMUSRAM_RSIZE) & ~0xf)
++#endif
+ #define NONBOOT_CPUS_OFF_LOOP (500000)
+ 
+ #define DSUGRF_REG_CNT			(0x78 / 4 + 1)
+@@ -104,10 +112,203 @@ struct rk3588_sleep_pmusram_data {
+ 		dsu_ddr_fw_mst_reg[FIREWALL_DSU_MST_CNT],
+ 		dsu_ddr_fw_con_reg[FIREWALL_DSU_CON_CNT];
+ 	uint32_t busioc_gpio0b_iomux_h;
++#if RK3588_SUSPEND_WAKEUP && DEBUG
++	uint32_t sleep_debug_en;
++#endif
+ };
+ 
+ static __pmusramdata struct rk3588_sleep_pmusram_data pmusram_data;
+ 
++#if RK3588_SUSPEND_WAKEUP
++struct rk3588_suspend_wakeup_cfg {
++	uint32_t sleep_mode_config;
++	uint32_t wakeup_config;
++	uint32_t linux_pm_state;
++	bool mode_configured;
++	bool wakeup_configured;
++	bool sleep_debug_en;
++};
++
++static spinlock_t rk3588_suspend_wakeup_lock;
++static struct rk3588_suspend_wakeup_cfg rk3588_suspend_wakeup_cfg;
++
++int rk3588_suspend_mode_handler(uint64_t subcmd, uint64_t config1,
++				uint64_t config2)
++{
++	int ret = RK_SIP_E_SUCCESS;
++
++	spin_lock(&rk3588_suspend_wakeup_lock);
++
++	switch (subcmd) {
++	case RK_SUSPEND_MODE_CONFIG:
++		if ((config1 >> 32) != 0ULL) {
++			ret = RK_SIP_E_INVALID_PARAM;
++			break;
++		}
++		rk3588_suspend_wakeup_cfg.sleep_mode_config = (uint32_t)config1;
++		rk3588_suspend_wakeup_cfg.mode_configured = true;
++		break;
++
++	case RK_WKUP_SOURCE_CONFIG:
++		if ((config1 >> 32) != 0ULL) {
++			ret = RK_SIP_E_INVALID_PARAM;
++			break;
++		}
++		rk3588_suspend_wakeup_cfg.wakeup_config = (uint32_t)config1;
++		rk3588_suspend_wakeup_cfg.wakeup_configured = true;
++		break;
++
++	case RK_GPIO_POWER_CONFIG:
++		/*
++		 * rockchip_pm_config.c always emits a sentinel call with
++		 * config2 == PM_INVALID_GPIO (0xffff) even when no
++		 * rockchip,power-ctrl GPIOs are configured. Accept the
++		 * terminator cleanly for slot indices 0..9 (up to 10 entries)
++		 * and reject external rail power-off GPIOs.
++		 */
++		if ((config2 == RK_PM_INVALID_GPIO) && (config1 <= 9ULL)) {
++			ret = RK_SIP_E_SUCCESS;
++		} else {
++			ret = RK_SIP_E_NOT_SUPPORTED;
++		}
++		break;
++
++	case RK_SUSPEND_DEBUG_ENABLE:
++		if (config1 > 1ULL) {
++			ret = RK_SIP_E_INVALID_PARAM;
++			break;
++		}
++		rk3588_suspend_wakeup_cfg.sleep_debug_en = (config1 != 0ULL);
++		break;
++
++	case RK_LINUX_PM_STATE:
++		if (config1 > 0xffULL) {
++			ret = RK_SIP_E_INVALID_PARAM;
++			break;
++		}
++		rk3588_suspend_wakeup_cfg.linux_pm_state = (uint32_t)config1;
++		break;
++
++	case RK_PWM_REGULATOR_CONFIG:
++	case RK_APIOS_SUSPEND_CONFIG:
++	case RK_VIRTUAL_POWEROFF:
++	case RK_SUSPEND_WFI_TIME_MS:
++	case RK_SUSPEND_IO_RET_CONFIG:
++	case RK_SLEEP_PIN_CONFIG:
++	case RK_SLEEP_IO_CONFIG:
++	default:
++		ret = RK_SIP_E_NOT_SUPPORTED;
++		break;
++	}
++
++	spin_unlock(&rk3588_suspend_wakeup_lock);
++
++	return ret;
++}
++
++#if DEBUG
++static uint32_t rk3588_resume_cpuon_log_left;
++
++static void rk3588_suspend_debug_dump_before_m0_resume(void);
++
++static __pmusramfunc void pmusram_debug_putc(uint32_t ch)
++{
++	uintptr_t uart = UART2_BASE;
++	unsigned int timeout = 20000U;
++
++	if (pmusram_data.sleep_debug_en == 0U) {
++		return;
++	}
++
++	__asm__ volatile("" : "+r"(uart));
++	while (((mmio_read_32(uart + 0x14U) & 0x20U) == 0U) && (timeout > 0U)) {
++		timeout--;
++		__asm__ volatile("nop");
++	}
++	mmio_write_32(uart, ch & 0xffU);
++	timeout = 20000U;
++	while (((mmio_read_32(uart + 0x14U) & 0x60U) != 0x60U) && (timeout > 0U)) {
++		timeout--;
++		__asm__ volatile("nop");
++	}
++}
++
++static inline void dram_debug_putc(uint32_t ch)
++{
++	uintptr_t uart = UART2_BASE;
++	unsigned int timeout = 20000U;
++
++	if (pmusram_data.sleep_debug_en == 0U) {
++		return;
++	}
++
++	__asm__ volatile("" : "+r"(uart));
++	while (((mmio_read_32(uart + 0x14U) & 0x20U) == 0U) && (timeout > 0U)) {
++		timeout--;
++		__asm__ volatile("nop");
++	}
++	mmio_write_32(uart, ch & 0xffU);
++	timeout = 20000U;
++	while (((mmio_read_32(uart + 0x14U) & 0x60U) != 0x60U) && (timeout > 0U)) {
++		timeout--;
++		__asm__ volatile("nop");
++	}
++}
++#endif /* DEBUG */
++
++static __pmusramfunc void dsu_restore_early(void)
++{
++	const uint32_t *src;
++	uintptr_t dst;
++	unsigned int i;
++
++	/*
++	 * Decouple PMUSRAM source pointers from MMIO destination bases so GCC
++	 * IVOPTS cannot hoist (&pmusram_data - MMIO_BASE) into a 64-bit
++	 * literal pool entry in DRAM .rodata. At this point of warm resume,
++	 * DSU_SGRF DDR-hash and FIREWALL_DSU have just reset, so any DRAM read
++	 * before restoration completes is fatal.
++	 */
++	src = pmusram_data.dsusgrf_soc_con;
++	dst = DSUSGRF_BASE + DSUSGRF_SOC_CON(0);
++	__asm__ volatile("" : "+r"(src), "+r"(dst));
++	for (i = 0U; i < DSUSGRF_SOC_CON_CNT; i++) {
++		mmio_write_32(dst + (i * 4U), WITH_16BITS_WMSK(src[i]));
++	}
++
++	src = pmusram_data.dsusgrf_ddr_hash_con;
++	dst = DSUSGRF_BASE + DSUSGRF_DDR_HASH_CON(0);
++	__asm__ volatile("" : "+r"(src), "+r"(dst));
++	for (i = 0U; i < DSUSGRF_DDR_HASH_CON_CNT; i++) {
++		mmio_write_32(dst + (i * 4U), src[i]);
++	}
++
++	/* dsu ddr firewall */
++	src = pmusram_data.dsu_ddr_fw_rgn_reg;
++	dst = FIREWALL_DSU_BASE + FIREWALL_DSU_RGN(0);
++	__asm__ volatile("" : "+r"(src), "+r"(dst));
++	for (i = 0U; i < FIREWALL_DSU_RGN_CNT; i++) {
++		mmio_write_32(dst + (i * 4U), src[i]);
++	}
++
++	src = pmusram_data.dsu_ddr_fw_mst_reg;
++	dst = FIREWALL_DSU_BASE + FIREWALL_DSU_MST(0);
++	__asm__ volatile("" : "+r"(src), "+r"(dst));
++	for (i = 0U; i < FIREWALL_DSU_MST_CNT; i++) {
++		mmio_write_32(dst + (i * 4U), src[i]);
++	}
++
++	src = pmusram_data.dsu_ddr_fw_con_reg;
++	dst = FIREWALL_DSU_BASE + FIREWALL_DSU_CON(0);
++	__asm__ volatile("" : "+r"(src), "+r"(dst));
++	for (i = 0U; i < FIREWALL_DSU_CON_CNT; i++) {
++		mmio_write_32(dst + (i * 4U), src[i]);
++	}
++
++	dsb();
++	isb();
++}
++#else
+ static __pmusramfunc void dsu_restore_early(void)
+ {
+ 	int i;
+@@ -134,15 +335,39 @@ static __pmusramfunc void dsu_restore_early(void)
+ 		mmio_write_32(FIREWALL_DSU_BASE + FIREWALL_DSU_CON(i),
+ 			      pmusram_data.dsu_ddr_fw_con_reg[i]);
+ }
++#endif
+ 
+ static __pmusramfunc void ddr_resume(void)
+ {
++#if RK3588_SUSPEND_WAKEUP
++#if DEBUG
++	uint32_t init_fsm = mmio_read_32(PMU_BASE + PMU1_PWR_FSM) & 0xfU;
++
++	pmusram_debug_putc('R');
++	pmusram_debug_putc((init_fsm < 10U) ? ('0' + init_fsm) :
++			   ('a' + init_fsm - 10U));
++#endif
++	/*
++	 * Wait for PMU1 FSM to return to normal state (4'h0) BEFORE touching
++	 * DSU_SGRF/DRAM so cluster/core wake sequencing has completed.
++	 */
++	while ((mmio_read_32(PMU_BASE + PMU1_PWR_FSM) & 0xfU) != 0U) {
++		__asm__ volatile("nop");
++	}
++#if DEBUG
++	pmusram_debug_putc('0');
++#endif
++#endif
++
+ 	/* check the crypto function had been enabled or not */
+ 	if ((mmio_read_32(DSUSGRF_BASE + DSU_SGRF_SOC_CON(4)) & BIT(4)) != 0) {
+ 		/* enable the crypto function */
+ 		mmio_write_32(DSUSGRF_BASE + DSU_SGRF_SOC_CON(4), BITS_WITH_WMASK(0, 0x1, 4));
+ 		dsb();
+ 		isb();
++#if RK3588_SUSPEND_WAKEUP && DEBUG
++		pmusram_debug_putc('C');
++#endif
+ 
+ 		__asm__ volatile ("mov	x0, #3\n"
+ 				  "dsb	sy\n"
+@@ -154,6 +379,9 @@ static __pmusramfunc void ddr_resume(void)
+ 	}
+ 
+ 	dsu_restore_early();
++#if RK3588_SUSPEND_WAKEUP && DEBUG
++	pmusram_debug_putc('D');
++#endif
+ }
+ 
+ static void dsu_core_save(void)
+@@ -202,7 +430,11 @@ void clk_gate_con_save(void)
+ 	for (i = 0; i < CRU_CLKGATE_CON_CNT; i++, j++)
+ 		clk_save[j] = mmio_read_32(CRU_BASE + CRU_CLKGATE_CON(i));
+ 
++#if RK3588_SUSPEND_WAKEUP
++	clk_save[j++] = mmio_read_32(PHP_CRU_BASE + PHPCRU_CLKGATE_CON);
++#else
+ 	clk_save[j] = mmio_read_32(PHP_CRU_BASE + PHPCRU_CLKGATE_CON);
++#endif
+ 
+ 	for (i = 0; i < SECURECRU_CLKGATE_CON_CNT; i++, j++)
+ 		clk_save[j] = mmio_read_32(SCRU_BASE + SECURECRU_CLKGATE_CON(i));
+@@ -215,8 +447,16 @@ void clk_gate_con_disable(void)
+ {
+ 	int i;
+ 
+-	for (i = 0; i < CRU_CLKGATE_CON_CNT; i++)
++	for (i = 0; i < CRU_CLKGATE_CON_CNT; i++) {
++#if RK3588_SUSPEND_WAKEUP
++		/* Keep WDT0 pclk/tclk gate bits [1:0] intact. */
++		if (i == 15) {
++			mmio_write_32(CRU_BASE + CRU_CLKGATE_CON(i), 0xfffc0000);
++			continue;
++		}
++#endif
+ 		mmio_write_32(CRU_BASE + CRU_CLKGATE_CON(i), 0xffff0000);
++	}
+ 
+ 	 mmio_write_32(PHP_CRU_BASE + PHPCRU_CLKGATE_CON, 0xffff0000);
+ 
+@@ -235,8 +475,13 @@ void clk_gate_con_restore(void)
+ 		mmio_write_32(CRU_BASE + CRU_CLKGATE_CON(i),
+ 			      WITH_16BITS_WMSK(clk_save[j]));
+ 
++#if RK3588_SUSPEND_WAKEUP
++	mmio_write_32(PHP_CRU_BASE + PHPCRU_CLKGATE_CON,
++		      WITH_16BITS_WMSK(clk_save[j++]));
++#else
+ 	mmio_write_32(PHP_CRU_BASE + PHPCRU_CLKGATE_CON,
+ 		      WITH_16BITS_WMSK(clk_save[j]));
++#endif
+ 
+ 	for (i = 0; i < SECURECRU_CLKGATE_CON_CNT; i++, j++)
+ 		mmio_write_32(SCRU_BASE + SECURECRU_CLKGATE_CON(i),
+@@ -245,6 +490,10 @@ void clk_gate_con_restore(void)
+ 	for (i = 0; i < PMU1CRU_CLKGATE_CON_CNT; i++, j++)
+ 		mmio_write_32(PMU1CRU_BASE + CRU_CLKGATE_CON(i),
+ 			      WITH_16BITS_WMSK(clk_save[j]));
++
++#if RK3588_SUSPEND_WAKEUP && DEBUG
++	rk3588_suspend_debug_dump_before_m0_resume();
++#endif
+ }
+ 
+ static void pmu_bus_idle_req(uint32_t bus, uint32_t state)
+@@ -590,8 +839,182 @@ out:
+ 	return 0;
+ }
+ 
++#if RK3588_SUSPEND_WAKEUP
++static gicv3_its_ctx_t rk3588_its_ctx[2];
++static bool rk3588_its_saved[2];
++#if DEBUG
++static uint32_t rk3588_its_pre_ctlr[2];
++#endif
++
++static const uintptr_t rk3588_its_bases[2] = {
++	PLAT_GICITS0_BASE,
++	PLAT_GICITS1_BASE,
++};
++
++static bool rk3588_gic_its_is_idle(uintptr_t base)
++{
++	uint32_t ctlr = mmio_read_32(base + GITS_CTLR);
++
++	return ((ctlr & GITS_CTLR_QUIESCENT_BIT) != 0U) &&
++	       ((ctlr & GITS_CTLR_ENABLED_BIT) == 0U);
++}
++
++static bool rk3588_gic_its_wait_quiescent(uintptr_t base)
++{
++	uint32_t ctlr = mmio_read_32(base + GITS_CTLR);
++	unsigned int loop;
++
++	if ((ctlr & GITS_CTLR_ENABLED_BIT) != 0U) {
++		mmio_write_32(base + GITS_CTLR, ctlr & ~GITS_CTLR_ENABLED_BIT);
++		dsb();
++	}
++
++	for (loop = 0U; loop < RK_GIC_ITS_QUIESCENT_LOOP; loop++) {
++		if ((mmio_read_32(base + GITS_CTLR) & GITS_CTLR_QUIESCENT_BIT) != 0U) {
++			return true;
++		}
++		udelay(1U);
++	}
++
++	return false;
++}
++
++/*
++ * GIC-600 ITS0/ITS1 physically reside in PD_PHP (RK3588 TRM Table 7-1).
++ * Before powering down PD_PHP, save
++ * and disable any ITS that is not already disabled & quiescent so PCIe MSI-X
++ * routing survives PD_PHP power-gating.
++ */
++static void rk3588_gic_its_suspend(void)
++{
++	unsigned int i;
++
++	if (pmu_power_domain_st(PD_PHP) != pmu_pd_on) {
++		for (i = 0U; i < ARRAY_SIZE(rk3588_its_bases); i++) {
++			rk3588_its_saved[i] = false;
++#if DEBUG
++			rk3588_its_pre_ctlr[i] = 0xdead0000U;
++#endif
++		}
++		return;
++	}
++
++	for (i = 0U; i < ARRAY_SIZE(rk3588_its_bases); i++) {
++		uintptr_t base = rk3588_its_bases[i];
++
++#if DEBUG
++		rk3588_its_pre_ctlr[i] = mmio_read_32(base + GITS_CTLR);
++#endif
++		if (!rk3588_gic_its_is_idle(base)) {
++			gicv3_its_save_disable(base, &rk3588_its_ctx[i]);
++			rk3588_its_saved[i] = true;
++		} else {
++			rk3588_its_saved[i] = false;
++		}
++	}
++}
++
++/*
++ * Restore any GIC-600 ITS saved before PD_PHP power-down: restore
++ * CBASER/BASERn/CTLR, clear CWRITER to 0 so it matches CREADR after CBASER
++ * reload, then restore saved GITS_CTLR.
++ * Invoked at the end of pmu_power_domains_resume() once PD_PHP, its Q-channels,
++ * and pd_php_restore() are back online and before GIC CPUIF is enabled.
++ */
++static void rk3588_gic_its_resume(void)
++{
++	unsigned int i;
++
++	if (pmu_power_domain_st(PD_PHP) != pmu_pd_on) {
++		return;
++	}
++
++	for (i = 0U; i < ARRAY_SIZE(rk3588_its_bases); i++) {
++		uintptr_t base = rk3588_its_bases[i];
++
++		if (!rk3588_its_saved[i]) {
++			continue;
++		}
++
++		if (rk3588_gic_its_wait_quiescent(base)) {
++			gicv3_its_restore(base, &rk3588_its_ctx[i]);
++			mmio_write_64(base + GITS_CWRITER, 0ULL);
++			dsb();
++			mmio_write_32(base + GITS_CTLR,
++				      rk3588_its_ctx[i].gits_ctlr);
++			dsb();
++		} else {
++			WARN("RK3588 resume: GIC ITS%u not quiescent (0x%x)\n",
++			     i, mmio_read_32(base + GITS_CTLR));
++		}
++
++		rk3588_its_saved[i] = false;
++	}
++}
++
++/*
++ * Before restoring PD_VOP, verify
++ * all 7 VOP internal sub-power-domains report OFF in PMU2_VOP_SUBPD_STATE.
++ * If any sub-PD memory stayed up across suspend, pulse PD_VOP and clear the
++ * VOP internal sub-PD power controller cleanly before Linux touches VOP2.
++ */
++static void rk3588_vop_subpd_check_reset(void)
++{
++	unsigned int loop;
++
++	if ((mmio_read_32(PMU_BASE + PMU2_VOP_SUBPD_STATE) &
++	     RK_PMU2_VOP_SUBPD_ALL_OFF_MSK) == RK_PMU2_VOP_SUBPD_ALL_OFF_MSK) {
++		return;
++	}
++
++	WARN("RK3588 resume: VOP subpd mem up (0x%x), resetting\n",
++	     mmio_read_32(PMU_BASE + PMU2_VOP_SUBPD_STATE));
++
++	pmu_set_power_domain(PD_VOP, pmu_pd_on);
++	mmio_write_32(VOP_BASE + RK_VOP_SUBPD_PWR_CON,
++		      RK_VOP_SUBPD_PWR_REQ_ALL);
++	for (loop = 0U; loop < RK_VOP_SUBPD_WAIT_LOOP; loop++) {
++		if ((mmio_read_32(VOP_BASE + RK_VOP_SUBPD_PWR_ST) &
++		     RK_VOP_SUBPD_PWR_BUSY_BIT) == 0U) {
++			break;
++		}
++		udelay(5U);
++	}
++
++	mmio_write_32(VOP_BASE + RK_VOP_SUBPD_PWR_CON, 0U);
++	for (loop = 0U; loop < RK_VOP_SUBPD_WAIT_LOOP; loop++) {
++		if ((mmio_read_32(VOP_BASE + RK_VOP_SUBPD_PWR_ST) &
++		     RK_VOP_SUBPD_PWR_ST_MSK) == 0U) {
++			break;
++		}
++		udelay(5U);
++	}
++
++	for (loop = 0U; loop < RK_VOP_SUBPD_WAIT_LOOP; loop++) {
++		if ((mmio_read_32(PMU_BASE +
++				  PMU2_BISR_STATUS(RK_PMU2_VOP_SUBPD_BISR_IDX)) &
++		     RK_PMU2_VOP_SUBPD_BISR_MSK) ==
++		    RK_PMU2_VOP_SUBPD_BISR_MSK) {
++			break;
++		}
++		udelay(5U);
++	}
++
++	pmu_set_power_domain(PD_VOP, pmu_pd_off);
++
++	if ((mmio_read_32(PMU_BASE + PMU2_VOP_SUBPD_STATE) &
++	     RK_PMU2_VOP_SUBPD_ALL_OFF_MSK) != RK_PMU2_VOP_SUBPD_ALL_OFF_MSK) {
++		WARN("RK3588 resume: VOP subpd reset incomplete (0x%x)\n",
++		     mmio_read_32(PMU_BASE + PMU2_VOP_SUBPD_STATE));
++	}
++}
++#endif /* RK3588_SUSPEND_WAKEUP */
++
+ static void pmu_power_domains_suspend(void)
+ {
++#if RK3588_SUSPEND_WAKEUP
++	rk3588_gic_its_suspend();
++#endif
+ 	ddr_data.qch_pwr_st =
+ 		mmio_read_32(PMU_BASE + PMU2_QCHANNEL_STATUS) & PMU2_QCH_PWR_MSK;
+ 	ddr_data.pmu_pd_st0 = mmio_read_32(PMU_BASE + PMU2_PWR_GATE_ST(0));
+@@ -616,7 +1039,23 @@ static void pmu_power_domains_suspend(void)
+ 	pmu_bus_idle_req(BUS_ID_VO1USBTOP, bus_idle);
+ 	pmu_bus_idle_req(BUS_ID_SECURE_VO1USB_CHANNEL, bus_idle);
+ 
++#if RK3588_SUSPEND_WAKEUP
++	/*
++	 * Only power-gate PD_USB when RKPM_SLP_PMIC_LP (BIT(5)) is requested;
++	 * when degrading OS sleep_mode_config=0x4 (RKPM_SLP_ARMOFF_DDRPD) to
++	 * safe ARMPD hardware mode (PMU1_PWR_CON=0x1), keep PD_USB powered and
++	 * only request BUS_ID_USB idle.
++	 */
++	if (rk3588_suspend_wakeup_cfg.mode_configured &&
++	    ((rk3588_suspend_wakeup_cfg.sleep_mode_config &
++	      RKPM_SLP_PMIC_LP) != 0U)) {
++		pmu_set_power_domain(PD_USB, pmu_pd_off);
++	} else {
++		pmu_bus_idle_req(BUS_ID_USB, bus_idle);
++	}
++#else
+ 	pmu_bus_idle_req(BUS_ID_USB, bus_idle);
++#endif
+ 
+ 	pmu_set_power_domain(PD_GPU, pmu_pd_off);
+ 
+@@ -686,6 +1125,9 @@ static void pmu_power_domains_resume(void)
+ 	pmu_set_power_domain(PD_ISP1, !!(ddr_data.pmu_pd_st0 & BIT(PD_ISP1)));
+ 	pmu_set_power_domain(PD_FEC, !!(ddr_data.pmu_pd_st0 & BIT(PD_FEC)));
+ 
++#if RK3588_SUSPEND_WAKEUP
++	rk3588_vop_subpd_check_reset();
++#endif
+ 	pmu_set_power_domain(PD_VOP, !!(ddr_data.pmu_pd_st0 & BIT(PD_VOP)));
+ 
+ 	pmu_set_power_domain(PD_VO1, !!(ddr_data.pmu_pd_st0 & BIT(PD_VO1)));
+@@ -727,6 +1169,9 @@ static void pmu_power_domains_resume(void)
+ 		pd_php_restore();
+ 
+ 	qos_restore();
++#if RK3588_SUSPEND_WAKEUP
++	rk3588_gic_its_resume();
++#endif
+ }
+ 
+ static int cpus_power_domain_on(uint32_t cpu_id)
+@@ -835,6 +1280,23 @@ int rockchip_soc_cores_pwr_dm_on(unsigned long mpidr,
+ 
+ 	cpus_power_domain_on(cpu_id);
+ 
++#if RK3588_SUSPEND_WAKEUP && DEBUG
++	{
++		bool log_cpuon = false;
++
++		spin_lock(&rk3588_suspend_wakeup_lock);
++		if (rk3588_resume_cpuon_log_left > 0U) {
++			rk3588_resume_cpuon_log_left--;
++			log_cpuon = true;
++		}
++		spin_unlock(&rk3588_suspend_wakeup_lock);
++
++		if (log_cpuon) {
++			NOTICE("RK3588 resume: PSCI_CPU_ON cpu=%u\n", cpu_id);
++		}
++	}
++#endif
++
+ 	return PSCI_E_SUCCESS;
+ }
+ 
+@@ -844,6 +1306,19 @@ int rockchip_soc_cores_pwr_dm_on_finish(void)
+ 
+ 	mmio_write_32(PMU_BASE + PMU2_CPU_AUTO_PWR_CON(cpu_id),
+ 		      BITS_WITH_WMASK(0, 0xf, 0));
++#if RK3588_SUSPEND_WAKEUP
++	/*
++	 * USE_COHERENT_MEM=0 places cpuson_flags[] in normal cacheable .data,
++	 * so platform_cpu_warmboot's MMU-off zeroing does not snoop other
++	 * cores' caches. Clear and flush our slot coherently after MMU-on.
++	 */
++	assert(cpu_id < PLATFORM_CORE_COUNT);
++	cpuson_flags[cpu_id] = 0U;
++	dsb();
++	flush_dcache_range((uintptr_t)&cpuson_flags[cpu_id],
++			   sizeof(cpuson_flags[cpu_id]));
++	dsb();
++#endif
+ 
+ 	return PSCI_E_SUCCESS;
+ }
+@@ -888,12 +1363,26 @@ int rockchip_soc_cores_pwr_dm_resume(void)
+ 
+ 	mmio_write_32(PMU_BASE + PMU2_CPU_AUTO_PWR_CON(cpu_id),
+ 		      BITS_WITH_WMASK(0, 0x3, 0));
++#if RK3588_SUSPEND_WAKEUP
++	/*
++	 * Clear cpuson_flags[cpu_id] when a core exits CPU_SUSPEND early
++	 * without powering off (bypassing platform_cpu_warmboot), preventing
++	 * stale PMU_CPU_AUTO_PWRDN from tripping assert(cpuson_flags==0) on
++	 * subsequent PSCI_CPU_ON after system resume.
++	 */
++	assert(cpu_id < PLATFORM_CORE_COUNT);
++	cpuson_flags[cpu_id] = 0U;
++	dsb();
++	flush_dcache_range((uintptr_t)&cpuson_flags[cpu_id],
++			   sizeof(cpuson_flags[cpu_id]));
++#endif
+ 
+ 	dsb();
+ 
+ 	return PSCI_E_SUCCESS;
+ }
+ 
++#if !RK3588_SUSPEND_WAKEUP
+ static void ddr_sleep_config(void)
+ {
+ 	int i;
+@@ -992,6 +1481,7 @@ static void ddr_sleep_config_restore(void)
+ 			      0x28000000 | ddr_data.ddrgrf_chn_con2[3]);
+ 	}
+ }
++#endif /* !RK3588_SUSPEND_WAKEUP */
+ 
+ static void pmu_sleep_config(void)
+ {
+@@ -1001,10 +1491,19 @@ static void pmu_sleep_config(void)
+ 	uint32_t pmu2_bus_idle_con[3] = {0}, pmu2_pwr_gate_con[3] = {0};
+ 	uint32_t pmu2_vol_gate_con[3] = {0}, pmu2_qch_pwr_con = 0;
+ 	int i;
++#if RK3588_SUSPEND_WAKEUP
++	uint32_t cpu_id = plat_my_core_pos();
++	uint32_t req_mode;
++	uint32_t pmu1_rst0, pmu1_soc_st, pmu1_biu_st;
++	bool debug_en;
++#endif
+ 
+ 	ddr_data.pmu1grf_soc_con7 = mmio_read_32(PMU1GRF_BASE + PMU1_GRF_SOC_CON(7));
+ 	ddr_data.pmu1grf_soc_con8 = mmio_read_32(PMU1GRF_BASE + PMU1_GRF_SOC_CON(8));
+ 	ddr_data.pmu1grf_soc_con9 = mmio_read_32(PMU1GRF_BASE + PMU1_GRF_SOC_CON(9));
++#if RK3588_SUSPEND_WAKEUP
++	ddr_data.pmu1grf_soc_con2 = mmio_read_32(PMU1GRF_BASE + PMU1_GRF_SOC_CON(2));
++#endif
+ 	ddr_data.pmu1sgrf_soc_con14 = mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(14));
+ 	ddr_data.pmu0sgrf_soc_con1 = mmio_read_32(PMU0SGRF_BASE + PMU0_SGRF_SOC_CON(1));
+ 	ddr_data.pmu0grf_soc_con1 = mmio_read_32(PMU0GRF_BASE + PMU0_GRF_SOC_CON(1));
+@@ -1020,10 +1519,97 @@ static void pmu_sleep_config(void)
+ 	ddr_data.gpio0a_iomux_l = mmio_read_32(PMU0IOC_BASE + 0);
+ 	ddr_data.gpio0a_iomux_h = mmio_read_32(PMU0IOC_BASE + 4);
+ 	ddr_data.pmu0grf_soc_con3 = mmio_read_32(PMU0GRF_BASE + PMU0_GRF_SOC_CON(3));
++#if RK3588_SUSPEND_WAKEUP
++	ddr_data.pmu0grf_soc_con0 = mmio_read_32(PMU0GRF_BASE + PMU0_GRF_SOC_CON(0));
++#endif
+ 
+ 	/* PMU1 repair disable */
+ 	mmio_write_32(PMU0GRF_BASE + PMU0_GRF_SOC_CON(0), 0x00010000);
+ 
++#if RK3588_SUSPEND_WAKEUP
++	/*
++	 * Ensure PMUSRAM stays remapped to the CPU warm-boot reset vector
++	 * (0xffff0000) across suspend, and clear any stale PMU0 mode-0 state.
++	 */
++	mmio_write_32(PMU0SGRF_BASE + PMU0_SGRF_SOC_CON(2), 0x00030001);
++	mmio_write_32(PMU_BASE + PMU0_WAKEUP_INT_CON, 0x00010000);
++	mmio_write_32(PMU_BASE + PMU0_PWR_CON, 0xffff0000);
++
++	/*
++	 * Do NOT mux GPIO0_A2/A3 to PMIC_SLEEP1/2 or route PMU sleep signals
++	 * via PMU0_GRF_SOC_CON3: on boards where RK806 PWRCTRL1 is configured
++	 * as active-high POWOFF (for PSCI SYSTEM_OFF) and GPIO0_A3 drives an
++	 * external buck VSEL, asserting PMIC_SLEEP powers off the board and
++	 * open TF-A has no DDR retraining firmware for VD_DDR/VD_LOGIC off.
++	 * Pin assumption matches Radxa ROCK 5T: only switch TSADC_SHUT_ORG
++	 * (GPIO0_A1) and SPI2_CS0 (GPIO0_B1) to GPIO while leaving GPIO0_A2/A3
++	 * and RTC_INT_L (GPIO0_B0) untouched. Other RK3588 boards must verify
++	 * GPIO0 muxing and PWRCTRL1 polarity against their schematic/DTS.
++	 */
++	mmio_write_32(PMU0IOC_BASE + 0, BITS_WITH_WMASK(0, 0xf, 4));
++	mmio_write_32(PMU0IOC_BASE + 8, BITS_WITH_WMASK(0, 0xf, 4));
++
++	spin_lock(&rk3588_suspend_wakeup_lock);
++	req_mode = rk3588_suspend_wakeup_cfg.mode_configured ?
++		   rk3588_suspend_wakeup_cfg.sleep_mode_config :
++		   RKPM_SLP_ARMPD;
++	pmu1_wkup_int_con = rk3588_suspend_wakeup_cfg.wakeup_configured ?
++			    (rk3588_suspend_wakeup_cfg.wakeup_config &
++			     RK_PMU1_WKUP_SAFE_MASK) :
++			    BIT(WAKEUP_GPIO0_INT_EN);
++	debug_en = rk3588_suspend_wakeup_cfg.sleep_debug_en ||
++		   ((req_mode & RKPM_SLP_PMU_DBG) != 0U);
++	spin_unlock(&rk3588_suspend_wakeup_lock);
++
++	/*
++	 * If the caller enabled RKPM_CPU0_WKUP_EN (bit 0), route CPU wakeup
++	 * to the actual suspending core; if no wakeup source was left enabled,
++	 * fall back to GPIO0 (PMIC PWRON + RTC alarm) so the system remains
++	 * wakeable.
++	 */
++	if ((pmu1_wkup_int_con & BIT(WAKEUP_CPU0_INT_EN)) != 0U) {
++		pmu1_wkup_int_con = (pmu1_wkup_int_con & ~0xffU) | BIT(cpu_id);
++	}
++	if (pmu1_wkup_int_con == 0U) {
++		pmu1_wkup_int_con = BIT(WAKEUP_GPIO0_INT_EN);
++	}
++
++	/*
++	 * Use PMU1_PWR_CON = BIT(powermode_en) (0x0001) in
++	 * safe ARMPD mode:
++	 * - Core0 + DSU/VD_LITDSU power down via PMU1 FSM (4'h1 / 4'h2);
++	 * - Non-core peripheral PDs (except PD_USB, which stays powered unless
++	 *   RKPM_SLP_PMIC_LP is requested) and 7 Q-channels are already
++	 *   powered down or idled cleanly in software;
++	 * - Hardware QCH/Bus/DDR/PowerGate/PLL sub-controls are left at 0 so
++	 *   PMU1 FSM advances cleanly through 4'h3..4'h7 into 4'h8 (Sleep)
++	 *   without deadlocking on unprepared LPDDR5 UMCTL2/MSCH0..3 idle,
++	 *   PD_SECURE nested power gating, or un-slowed GPLL/SPLL power-down.
++	 */
++	pmu1_pwr_con = BIT(powermode_en);
++
++	/*
++	 * Keep PMU1_CRU_PWR_CON at 0 in safe ARMPD mode: external PMIC rails,
++	 * 24MHz osc, and all PLLs stay active; clear
++	 * alive_osc_mode_en whenever PMU MCU is active so PMU1 CRU hardware
++	 * low-frequency switching does not disturb clk_pmu/hclk_pmu/PMU M0.
++	 */
++	pmu1_cru_pwr_con = 0U;
++
++	pmu1_ddr_pwr_con = 0U;
++
++#if DEBUG
++	pmusram_data.sleep_debug_en = debug_en ? 1U : 0U;
++	psram_sleep_cfg->ddr_flag = debug_en ? 1U : 0U;
++#else
++	psram_sleep_cfg->ddr_flag = 0U;
++#endif
++	if (debug_en) {
++		NOTICE("RK3588 suspend enter: cpu=%u req_mode=0x%x pwr=0x%x wkup=0x%x ddr=0x%x cru=0x%x\n",
++		       cpu_id, req_mode, pmu1_pwr_con, pmu1_wkup_int_con,
++		       pmu1_ddr_pwr_con, pmu1_cru_pwr_con);
++	}
++#else
+ 	/* set pmic_sleep iomux */
+ 	mmio_write_32(PMU0IOC_BASE + 0,
+ 		      BITS_WITH_WMASK(1, 0xf, 8) |
+@@ -1054,6 +1640,7 @@ static void pmu_sleep_config(void)
+ 		BIT(pd_clk_src_gate_en);
+ 
+ 	pmu1_ddr_pwr_con = 0;
++#endif
+ 
+ 	pmu2_dsu_pwr_con =
+ 		BIT(DSU_PWRDN_EN) |
+@@ -1068,6 +1655,32 @@ static void pmu_sleep_config(void)
+ 		BIT(IDLE_REQ_LITDSU_EN) |
+ 		BIT(IDLE_REQ_ADB400_CORE_QCH_EN);
+ 
++#if RK3588_SUSPEND_WAKEUP
++	/*
++	 * Leave system PLLs powered/locked in safe ARMPD mode so GPLL/SPLL
++	 * never glitch CPU0/DSU/BUS/UART2 clocks on suspend or wakeup.
++	 */
++	pmu1_pll_pd_con[0] = 0U;
++	pmu1_pll_pd_con[1] = 0U;
++
++	/*
++	 * Keep hardware BIU idle and hardware power-gating empty: all 28
++	 * non-core peripheral PDs are already powered down in software, while
++	 * DDR/CENTER/BUS/TOP/SECURE remain alive without closed-source DDR FW.
++	 */
++	pmu2_bus_idle_con[0] = 0U;
++	pmu2_bus_idle_con[1] = 0U;
++	pmu2_bus_idle_con[2] = 0U;
++
++	pmu2_pwr_gate_con[0] = 0U;
++	pmu2_pwr_gate_con[1] = 0U;
++	pmu2_pwr_gate_con[2] = 0U;
++
++	pmu2_qch_pwr_con = 0U;
++
++	pmu2_vol_gate_con[0] = 0U;
++	pmu2_vol_gate_con[2] = 0U;
++#else
+ 	pmu1_pll_pd_con[0] =
+ 		BIT(B0PLL_PD_EN) |
+ 		BIT(B1PLL_PD_EN) |
+@@ -1102,7 +1715,12 @@ static void pmu_sleep_config(void)
+ 
+ 	pmu2_vol_gate_con[0] = 0x7;
+ 	pmu2_vol_gate_con[2] = 0;
++#endif
+ 
++#if RK3588_SUSPEND_WAKEUP
++	/* Clear suspending CPU auto power-down control before PMU1 mode 1 */
++	mmio_write_32(PMU_BASE + PMU2_CPU_AUTO_PWR_CON(cpu_id), 0x000f0000);
++#endif
+ 	mmio_write_32(PMU_BASE + PMU2_CORE_AUTO_PWR_CON(0), 0x00030000);
+ 	mmio_write_32(PMU_BASE + PMU2_CORE_AUTO_PWR_CON(1), 0x00030000);
+ 	mmio_write_32(PMU_BASE + PMU2_CORE_PWR_CON(0),
+@@ -1115,6 +1733,27 @@ static void pmu_sleep_config(void)
+ 	mmio_write_32(PMU_BASE + PMU2_DSU_PWR_CON,
+ 		      WITH_16BITS_WMSK(pmu2_dsu_pwr_con));
+ 
++#if RK3588_SUSPEND_WAKEUP
++	/* Stable/lock thresholds under 24MHz alive_osc mode */
++	mmio_write_32(PMU_BASE + PMU1_OSC_STABLE_CNT_THRESH, 120000);
++	mmio_write_32(PMU_BASE + PMU1_STABLE_CNT_THRESH, 120000);
++	mmio_write_32(PMU_BASE + PMU1_WAKEUP_RST_CLR_CNT_THRESH, 12000);
++	mmio_write_32(PMU_BASE + PMU1_PLL_LOCK_CNT_THRESH, 12000);
++	mmio_write_32(PMU_BASE + PMU1_PWM_SWITCH_CNT_THRESH, 48000);
++	mmio_write_32(PMU_BASE + PMU2_CORE0_STABLE_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_CORE0_PWRUP_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_CORE0_PWRDN_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_CORE1_STABLE_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_CORE1_PWRUP_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_CORE1_PWRDN_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_DSU_STABLE_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_DSU_PWRUP_CNT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU2_DSU_PWRDN_CNT_THRESH, 0);
++	if ((pmu1_wkup_int_con & BIT(WAKEUP_TIMEROUT_EN)) != 0U) {
++		mmio_write_32(PMU_BASE + PMU1_WAKEUP_TIMEOUT_THRESH,
++			      RK_PMU1_WKUP_TIMEOUT_MAX);
++	}
++#else
+ 	mmio_write_32(PMU_BASE + PMU1_OSC_STABLE_CNT_THRESH, 24000);
+ 	mmio_write_32(PMU_BASE + PMU1_STABLE_CNT_THRESH, 24000);
+ 	mmio_write_32(PMU_BASE + PMU1_WAKEUP_RST_CLR_CNT_THRESH, 24000);
+@@ -1129,6 +1768,7 @@ static void pmu_sleep_config(void)
+ 	mmio_write_32(PMU_BASE + PMU2_DSU_STABLE_CNT_THRESH, 24000);
+ 	mmio_write_32(PMU_BASE + PMU2_DSU_PWRUP_CNT_THRESH, 24000);
+ 	mmio_write_32(PMU_BASE + PMU2_DSU_PWRDN_CNT_THRESH, 24000);
++#endif
+ 
+ 	/* Config pmu power mode and pmu wakeup source */
+ 	mmio_write_32(PMU_BASE + PMU1_INT_MASK_CON,
+@@ -1149,8 +1789,10 @@ static void pmu_sleep_config(void)
+ 	for (i = 0; i < DDR_CHN_CNT; i++) {
+ 		mmio_write_32(PMU_BASE + PMU1_DDR_PWR_CON(i),
+ 			      WITH_16BITS_WMSK(pmu1_ddr_pwr_con));
++#if !RK3588_SUSPEND_WAKEUP
+ 		pmu2_bus_idle_con[1] |=
+ 			BIT(BUS_ID_MSCH0 - 16 + i);
++#endif
+ 	}
+ 
+ 	/* pll_pd */
+@@ -1159,8 +1801,14 @@ static void pmu_sleep_config(void)
+ 	mmio_write_32(PMU_BASE + PMU1_PLLPD_CON(1),
+ 		      WITH_16BITS_WMSK(pmu1_pll_pd_con[1]));
+ 
++#if RK3588_SUSPEND_WAKEUP
++	/* bypass all cores except the suspending core */
++	mmio_write_32(PMU_BASE + PMU2_PWR_CON1,
++		      BITS_WITH_WMASK(~BIT(cpu_id) & 0xffU, 0xffU, 0));
++#else
+ 	/* bypass cpu1~7*/
+ 	mmio_write_32(PMU_BASE + PMU2_PWR_CON1, 0x00ff00fe);
++#endif
+ 
+ 	/* bus idle */
+ 	mmio_write_32(PMU_BASE + PMU2_BUS_IDLE_CON(0),
+@@ -1169,8 +1817,10 @@ static void pmu_sleep_config(void)
+ 		      WITH_16BITS_WMSK(pmu2_bus_idle_con[1]));
+ 	mmio_write_32(PMU_BASE + PMU2_BUS_IDLE_CON(2),
+ 		      WITH_16BITS_WMSK(pmu2_bus_idle_con[2]));
++#if !RK3588_SUSPEND_WAKEUP
+ 	mmio_write_32(PMU_BASE + PMU2_BUS_IDLE_CON(2),
+ 		      0xf000f000);
++#endif
+ 	/* power gate */
+ 	mmio_write_32(PMU_BASE + PMU2_PWR_GATE_CON(0),
+ 		      WITH_16BITS_WMSK(pmu2_pwr_gate_con[0]));
+@@ -1188,12 +1838,78 @@ static void pmu_sleep_config(void)
+ 	mmio_write_32(PMU_BASE + PMU2_QCHANNEL_PWR_CON,
+ 		      BITS_WITH_WMASK(pmu2_qch_pwr_con, 0x7f, 0));
+ 
++#if RK3588_SUSPEND_WAKEUP
++	/*
++	 * Keep System SRAM (0xff000000) out of deep-sleep/shutdown so the
++	 * optional PMU M0 MSI doorbell firmware in SRAM region 7 stays intact
++	 * across suspend/resume.
++	 */
++	mmio_write_32(PMU_BASE + PMU2_MEMPWR_MD_GATE_SFTCON(0),
++		      0x000f0000);
++
++	/*
++	 * Align PMU1CRU_SOFTRST_CON00 with TRM reset state (0x2000: CORE=1,
++	 * BIU=0) across PMU1 mode 1 sleep:
++	 * - If PMU M0 core reset is already held (e.g. by msi_doorbell_suspend),
++	 *   release hresetn_pmu_cm0_biu (bit 12) while keeping core reset
++	 *   asserted so the BIU bridge is not held in reset during sleep.
++	 *   The MSI doorbell service's msi_db_hold_mcu() handles CORE=1, BIU=0.
++	 * - If core reset is not held (fallback when msi_doorbell_suspend()
++	 *   was not built in or could not hold reset), hold only core reset
++	 *   when M0 is halted/sleeping/locked-up AND has no pending bus
++	 *   transactions. When RK3588_MSI_DOORBELL=1, msi_doorbell_suspend()
++	 *   runs earlier and already clears the SRAM parameter magic; this
++	 *   fallback only aligns the reset line and does not modify SRAM.
++	 */
++	pmu1_rst0 = mmio_read_32(PMU1CRU_BASE + CRU_SOFTRST_CON(0));
++	if ((pmu1_rst0 & BIT(RK_PMU_CM0_SRST_CORE)) != 0U) {
++		if ((pmu1_rst0 & BIT(RK_PMU_CM0_SRST_BIU)) != 0U) {
++			mmio_write_32(PMU1CRU_BASE + CRU_SOFTRST_CON(0),
++				      BITS_WITH_WMASK(0U, 1U,
++						      RK_PMU_CM0_SRST_BIU));
++			dsb();
++		}
++	} else {
++		pmu1_soc_st = mmio_read_32(PMU1GRF_BASE + PMU1GRF_SOC_ST);
++		pmu1_biu_st = mmio_read_32(PMU1GRF_BASE + RK_PMU1GRF_BIU_STS);
++		if (((pmu1_soc_st & (PMU_MCU_STOP_MSK |
++				     RK_PMU1GRF_MCU_LOCKUP)) != 0U) &&
++		    (((pmu1_rst0 & BIT(RK_PMU_CM0_SRST_BIU)) != 0U) ||
++		     ((pmu1_biu_st & RK_PMU1GRF_MCU_NOPENDINGTRANS) != 0U))) {
++			mmio_write_32(PMU1CRU_BASE + CRU_SOFTRST_CON(0),
++				      BITS_WITH_WMASK(1U, 1U,
++						      RK_PMU_CM0_SRST_CORE));
++			dsb();
++		} else {
++			WARN("RK3588 suspend: PMU M0 active (rst0=0x%x soc_st=0x%x biu=0x%x)\n",
++			     pmu1_rst0, pmu1_soc_st, pmu1_biu_st);
++		}
++	}
++#else
+ 	mmio_write_32(PMU_BASE + PMU2_MEMPWR_MD_GATE_SFTCON(0),
+ 		      0x000f000f);
++#endif
+ }
+ 
+ static void pmu_sleep_restore(void)
+ {
++#if RK3588_SUSPEND_WAKEUP
++	uint32_t wkup_st = mmio_read_32(PMU_BASE + PMU1_WAKEUP_INT_ST);
++	uint32_t gpio0_st = 0U;
++	bool debug_en;
++	int i;
++
++	if ((wkup_st & BIT(WAKEUP_GPIO0_INT_EN)) != 0U) {
++		gpio0_st = mmio_read_32(GPIO0_BASE + GPIO_INT_STATUS);
++	}
++
++	spin_lock(&rk3588_suspend_wakeup_lock);
++	debug_en = rk3588_suspend_wakeup_cfg.sleep_debug_en ||
++		   ((rk3588_suspend_wakeup_cfg.sleep_mode_config &
++		     RKPM_SLP_PMU_DBG) != 0U);
++	spin_unlock(&rk3588_suspend_wakeup_lock);
++#endif
++
+ 	mmio_write_32(PMU1GRF_BASE + PMU1_GRF_SOC_CON(7),
+ 		      WITH_16BITS_WMSK(ddr_data.pmu1grf_soc_con7));
+ 	mmio_write_32(PMU1GRF_BASE + PMU1_GRF_SOC_CON(8),
+@@ -1223,6 +1939,20 @@ static void pmu_sleep_restore(void)
+ 	mmio_write_32(PMU_BASE + PMU0_WAKEUP_INT_CON, 0x00010000);
+ 	mmio_write_32(PMU_BASE + PMU0_PWR_CON, 0xffff0000);
+ 
++#if RK3588_SUSPEND_WAKEUP
++	mmio_write_32(PMU_BASE + PMU1_WAKEUP_TIMEOUT_THRESH, 0);
++	mmio_write_32(PMU_BASE + PMU1_CRU_PWR_CON, 0xffff0000);
++	for (i = 0; i < DDR_CHN_CNT; i++) {
++		mmio_write_32(PMU_BASE + PMU1_DDR_PWR_CON(i), 0xffff0000);
++	}
++	mmio_write_32(PMU_BASE + PMU1_PLLPD_CON(0), 0xffff0000);
++	mmio_write_32(PMU_BASE + PMU1_PLLPD_CON(1), 0xffff0000);
++	for (i = 0; i < 3; i++) {
++		mmio_write_32(PMU_BASE + PMU2_BUS_IDLE_CON(i), 0xffff0000);
++		mmio_write_32(PMU_BASE + PMU2_PWR_GATE_CON(i), 0xffff0000);
++	}
++#endif
++
+ 	mmio_write_32(PMU_BASE + PMU2_VOL_GATE_CON(0),
+ 		      WITH_16BITS_WMSK(ddr_data.pmu2_vol_gate_con[0]));
+ 	mmio_write_32(PMU_BASE + PMU2_VOL_GATE_CON(1),
+@@ -1242,6 +1972,15 @@ static void pmu_sleep_restore(void)
+ 		      WITH_16BITS_WMSK(ddr_data.gpio0a_iomux_h));
+ 	mmio_write_32(PMU0IOC_BASE + 0,
+ 		      WITH_16BITS_WMSK(ddr_data.gpio0a_iomux_l));
++
++#if RK3588_SUSPEND_WAKEUP
++	mmio_write_32(PMU0GRF_BASE + PMU0_GRF_SOC_CON(0),
++		      WITH_16BITS_WMSK(ddr_data.pmu0grf_soc_con0));
++	if (debug_en) {
++		NOTICE("RK3588 suspend wakeup: pmu1_wkup_st=0x%x gpio0_int_st=0x%x\n",
++		       wkup_st, gpio0_st);
++	}
++#endif
+ }
+ 
+ static void soc_sleep_config(void)
+@@ -1249,17 +1988,228 @@ static void soc_sleep_config(void)
+ 	ddr_data.gpio0b_iomux_l = mmio_read_32(PMU0IOC_BASE + 0x8);
+ 
+ 	pmu_sleep_config();
++#if !RK3588_SUSPEND_WAKEUP
+ 	ddr_sleep_config();
++#endif
+ }
+ 
+ static void soc_sleep_restore(void)
+ {
++#if !RK3588_SUSPEND_WAKEUP
+ 	ddr_sleep_config_restore();
++#endif
++
+ 	pmu_sleep_restore();
+ 
+ 	mmio_write_32(PMU0IOC_BASE + 0x8, WITH_16BITS_WMSK(ddr_data.gpio0b_iomux_l));
+ }
+ 
++#if RK3588_SUSPEND_WAKEUP
++static void rk3588_suspend_debug_dump_before_wfi(void)
++{
++#if DEBUG
++	uint32_t cpu_id = plat_my_core_pos();
++	uint32_t nonboot_msk = (~BIT(cpu_id)) & 0xffU;
++	uint32_t clst_st = mmio_read_32(PMU_BASE + PMU2_CLUSTER_ST);
++	uint32_t ddr01_c0 = 0U, ddr01_c1 = 0U, ddr01_c2 = 0U;
++
++	if ((clst_st & nonboot_msk) != nonboot_msk) {
++		WARN("RK3588 suspend: nonboot cpus not all off! cpu=%u clst_st=0x%x\n",
++		     cpu_id, clst_st);
++	}
++
++	if (pmusram_data.sleep_debug_en == 0U) {
++		return;
++	}
++
++	if (pmu_power_domain_st(PD_DDR01) == pmu_pd_on) {
++		ddr01_c0 = mmio_read_32(DDR01GRF_BASE + DDRGRF_CHA_CON(0));
++		ddr01_c1 = mmio_read_32(DDR01GRF_BASE + DDRGRF_CHA_CON(1));
++		ddr01_c2 = mmio_read_32(DDR01GRF_BASE + DDRGRF_CHA_CON(2));
++	}
++
++	NOTICE("PMU1: pwr=0x%x fsm=0x%x cru=0x%x wkup=0x%x st=0x%x pll=0x%x/0x%x\n",
++	       mmio_read_32(PMU_BASE + PMU1_PWR_CON),
++	       mmio_read_32(PMU_BASE + PMU1_PWR_FSM),
++	       mmio_read_32(PMU_BASE + PMU1_CRU_PWR_CON),
++	       mmio_read_32(PMU_BASE + PMU1_WAKEUP_INT_CON),
++	       mmio_read_32(PMU_BASE + PMU1_WAKEUP_INT_ST),
++	       mmio_read_32(PMU_BASE + PMU1_PLLPD_CON(0)),
++	       mmio_read_32(PMU_BASE + PMU1_PLLPD_CON(1)));
++	NOTICE("PMU1_DDR: 0x%x/0x%x/0x%x/0x%x PMU2: con1=0x%x dsu=0x%x cpu_auto=0x%x clst_st=0x%x\n",
++	       mmio_read_32(PMU_BASE + PMU1_DDR_PWR_CON(0)),
++	       mmio_read_32(PMU_BASE + PMU1_DDR_PWR_CON(1)),
++	       mmio_read_32(PMU_BASE + PMU1_DDR_PWR_CON(2)),
++	       mmio_read_32(PMU_BASE + PMU1_DDR_PWR_CON(3)),
++	       mmio_read_32(PMU_BASE + PMU2_PWR_CON1),
++	       mmio_read_32(PMU_BASE + PMU2_DSU_PWR_CON),
++	       mmio_read_32(PMU_BASE + PMU2_CPU_AUTO_PWR_CON(cpu_id)),
++	       clst_st);
++	NOTICE("PMU2_BUS: idle=0x%x/0x%x/0x%x pg=0x%x/0x%x vol=0x%x/0x%x pg_st=0x%x\n",
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_CON(0)),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_CON(1)),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_CON(2)),
++	       mmio_read_32(PMU_BASE + PMU2_PWR_GATE_CON(0)),
++	       mmio_read_32(PMU_BASE + PMU2_PWR_GATE_CON(1)),
++	       mmio_read_32(PMU_BASE + PMU2_VOL_GATE_CON(0)),
++	       mmio_read_32(PMU_BASE + PMU2_VOL_GATE_CON(2)),
++	       mmio_read_32(PMU_BASE + PMU2_PWR_GATE_ST(0)));
++	NOTICE("PMU0: pwr=0x%x wkup=0x%x st=0x%x bus_st=0x%x/0x%x ack=0x%x/0x%x qch=0x%x\n",
++	       mmio_read_32(PMU_BASE + PMU0_PWR_CON),
++	       mmio_read_32(PMU_BASE + PMU0_WAKEUP_INT_CON),
++	       mmio_read_32(PMU_BASE + PMU0_WAKEUP_INT_ST),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_ST(0)),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_ST(1)),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_ACK(0)),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_ACK(1)),
++	       mmio_read_32(PMU_BASE + PMU2_QCHANNEL_STATUS));
++	NOTICE("DDR_ST: fsm=0x%x st=0x%x sft0=0x%x grf01=0x%x/0x%x/0x%x\n",
++	       mmio_read_32(PMU_BASE + PMU1_DDR_PWR_FSM),
++	       mmio_read_32(PMU_BASE + PMU1_DDR_PWR_ST),
++	       mmio_read_32(PMU_BASE + PMU1_DDR_PWR_SFTCON(0)),
++	       ddr01_c0, ddr01_c1, ddr01_c2);
++	NOTICE("MCU_ITS: rst0=0x%x soc_st=0x%x biu=0x%x/%x gits_pre=0x%x/0x%x sv=0x%x\n",
++	       mmio_read_32(PMU1CRU_BASE + CRU_SOFTRST_CON(0)),
++	       mmio_read_32(PMU1GRF_BASE + PMU1GRF_SOC_ST),
++	       mmio_read_32(PMU1GRF_BASE + RK_PMU1GRF_BIU_CON),
++	       mmio_read_32(PMU1GRF_BASE + RK_PMU1GRF_BIU_STS),
++	       rk3588_its_pre_ctlr[0],
++	       rk3588_its_pre_ctlr[1],
++	       (rk3588_its_saved[0] ? 1U : 0U) | (rk3588_its_saved[1] ? 2U : 0U));
++	NOTICE("PMU1_PRE: sgrf=0x%x/0x%x/0x%x/0x%x/0x%x/0x%x scru=0x%x/0x%x/0x%x/0x%x mem=0x%x\n",
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(0)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(1)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(2)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(9)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(10)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(12)),
++	       mmio_read_32(PMU1SCRU_BASE + PMU1SCRU_GATE_CON(0)),
++	       mmio_read_32(PMU1SCRU_BASE + PMU1SCRU_GATE_CON(1)),
++	       mmio_read_32(PMU1SCRU_BASE + RK_PMU1SCRU_SOFTRST_CON(0)),
++	       mmio_read_32(PMU1SCRU_BASE + RK_PMU1SCRU_SOFTRST_CON(1)),
++	       mmio_read_32(PMU_BASE + PMU2_MEMPWR_MD_GATE_STATUS));
++	NOTICE("GPIO0: en=0x%x/0x%x msk=0x%x/0x%x typ=0x%x pol=0x%x st=0x%x raw=0x%x ext=0x%x gate5=0x%x\n",
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_EN_L),
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_EN_H),
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_MASK_L),
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_MASK_H),
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_TYPE_L),
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_POLARITY_L),
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_STATUS),
++	       mmio_read_32(GPIO0_BASE + GPIO_INT_RAWSTATUS),
++	       mmio_read_32(GPIO0_BASE + GPIO_EXT_PORT),
++	       mmio_read_32(PMU1CRU_BASE + CRU_CLKGATE_CON(5)));
++	NOTICE("WARM: sgrf2=0x%x flag=0x%x ddr_flag=0x%x sp=0x%llx fn=0x%llx insn0=0x%x\n",
++	       mmio_read_32(PMU0SGRF_BASE + PMU0_SGRF_SOC_CON(2)),
++	       psram_sleep_cfg->pm_flag,
++	       psram_sleep_cfg->ddr_flag,
++	       (unsigned long long)psram_sleep_cfg->sp,
++	       (unsigned long long)psram_sleep_cfg->ddr_func,
++	       mmio_read_32(PMUSRAM_BASE));
++	console_flush();
++#endif /* DEBUG */
++}
++
++#if DEBUG
++static void rk3588_suspend_debug_dump_before_m0_resume(void)
++{
++	uint32_t php_gate0 = 0xdead0000U, php_rst0 = 0xdead0000U;
++	uint32_t its0_ctlr = 0xdead0000U, its1_ctlr = 0xdead0000U;
++	uint32_t scru_gate0 = 0xdead0000U;
++
++	if (pmusram_data.sleep_debug_en == 0U) {
++		return;
++	}
++
++	if (pmu_power_domain_st(PD_PHP) == pmu_pd_on) {
++		php_gate0 = mmio_read_32(PHP_CRU_BASE + PHPCRU_CLKGATE_CON);
++		php_rst0 = mmio_read_32(PHP_CRU_BASE + CRU_SOFTRST_CON(0));
++		its0_ctlr = mmio_read_32(PLAT_GICITS0_BASE + GITS_CTLR);
++		its1_ctlr = mmio_read_32(PLAT_GICITS1_BASE + GITS_CTLR);
++	}
++	if (pmu_power_domain_st(PD_CRYPTO) == pmu_pd_on) {
++		scru_gate0 = mmio_read_32(SCRU_BASE + SECURECRU_CLKGATE_CON(0));
++	}
++
++	NOTICE("PMU1_RES: sel=0x%x/0x%x gate0=0x%x rst0=0x%x ac=0x%x/0x%x fsm=0x%x/%x grf=0x%x/0x%x/0x%x\n",
++	       mmio_read_32(PMU1CRU_BASE + CRU_CLKSEL_CON(0)),
++	       mmio_read_32(PMU1CRU_BASE + CRU_CLKSEL_CON(1)),
++	       mmio_read_32(PMU1CRU_BASE + CRU_CLKGATE_CON(0)),
++	       mmio_read_32(PMU1CRU_BASE + CRU_SOFTRST_CON(0)),
++	       mmio_read_32(PMU1CRU_BASE + RK_PMU1CRU_AUTOCS_CM0_CON0),
++	       mmio_read_32(PMU1CRU_BASE + RK_PMU1CRU_AUTOCS_CM0_CON1),
++	       mmio_read_32(PMU_BASE + PMU1_PWR_FSM),
++	       mmio_read_32(PMU_BASE + PMU1_CRU_PWR_FSM),
++	       mmio_read_32(PMU1GRF_BASE + RK_PMU1GRF_BIU_CON),
++	       mmio_read_32(PMU1GRF_BASE + RK_PMU1GRF_BIU_STS),
++	       mmio_read_32(PMU1GRF_BASE + PMU1GRF_SOC_ST));
++	NOTICE("PMU1_POST: sgrf=0x%x/0x%x/0x%x/0x%x/0x%x/0x%x scru=0x%x/0x%x/0x%x/0x%x mem=0x%x\n",
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(0)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(1)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(2)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(9)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(10)),
++	       mmio_read_32(PMU1SGRF_BASE + PMU1_SGRF_SOC_CON(12)),
++	       mmio_read_32(PMU1SCRU_BASE + PMU1SCRU_GATE_CON(0)),
++	       mmio_read_32(PMU1SCRU_BASE + PMU1SCRU_GATE_CON(1)),
++	       mmio_read_32(PMU1SCRU_BASE + RK_PMU1SCRU_SOFTRST_CON(0)),
++	       mmio_read_32(PMU1SCRU_BASE + RK_PMU1SCRU_SOFTRST_CON(1)),
++	       mmio_read_32(PMU_BASE + PMU2_MEMPWR_MD_GATE_STATUS));
++	NOTICE("TOP_RES: mode=0x%x/0x%x cpll6=0x%x gate0=0x%x php=0x%x/0x%x scru0=0x%x pd=0x%x bus=0x%x/0x%x qch=0x%x its=0x%x/0x%x\n",
++	       mmio_read_32(CRU_BASE + 0x280),
++	       mmio_read_32(BUSSCRU_BASE + 0x280),
++	       mmio_read_32(CRU_BASE + CRU_PLLS_CON(2, 6)),
++	       mmio_read_32(CRU_BASE + CRU_CLKGATE_CON(0)),
++	       php_gate0, php_rst0, scru_gate0,
++	       mmio_read_32(PMU_BASE + PMU2_PWR_GATE_ST(0)),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_ST(0)),
++	       mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_ST(1)),
++	       mmio_read_32(PMU_BASE + PMU2_QCHANNEL_STATUS),
++	       its0_ctlr, its1_ctlr);
++	NOTICE("VO1_RES: cg=0x%x/0x%x/0x%x/0x%x/0x%x rst=0x%x/0x%x/0x%x/0x%x prst=0x%x/0x%x vop_sub=0x%x hpd=0x%x/0x%x/0x%x\n",
++	       mmio_read_32(CRU_BASE + CRU_CLKGATE_CON(59)),
++	       mmio_read_32(CRU_BASE + CRU_CLKGATE_CON(60)),
++	       mmio_read_32(CRU_BASE + CRU_CLKGATE_CON(61)),
++	       mmio_read_32(CRU_BASE + CRU_CLKGATE_CON(72)),
++	       mmio_read_32(CRU_BASE + CRU_CLKGATE_CON(73)),
++	       mmio_read_32(CRU_BASE + CRU_SOFTRST_CON(60)),
++	       mmio_read_32(CRU_BASE + CRU_SOFTRST_CON(61)),
++	       mmio_read_32(CRU_BASE + CRU_SOFTRST_CON(72)),
++	       mmio_read_32(CRU_BASE + CRU_SOFTRST_CON(73)),
++	       mmio_read_32(PMU1CRU_BASE + CRU_SOFTRST_CON(3)),
++	       mmio_read_32(PMU1CRU_BASE + CRU_SOFTRST_CON(4)),
++	       mmio_read_32(PMU_BASE + PMU2_VOP_SUBPD_STATE),
++	       mmio_read_32(SYSGRF_BASE + RK_SYSGRF_SOC_CON2),
++	       mmio_read_32(SYSGRF_BASE + RK_SYSGRF_SOC_CON7),
++	       mmio_read_32(SYSGRF_BASE + RK_SYSGRF_SOC_STATUS1));
++}
++
++void rk3588_suspend_debug_dump_after_resume(void)
++{
++	uint32_t sram_magic = 0U, sram_state = 0U;
++
++	if (pmusram_data.sleep_debug_en == 0U) {
++		return;
++	}
++
++#if defined(RK3588_MSI_DOORBELL) && (RK3588_MSI_DOORBELL == 1)
++	sram_magic = mmio_read_32(RK_MSI_DB_PARAM_MAGIC_ADDR);
++	sram_state = mmio_read_32(RK_MSI_DB_PARAM_STATE_ADDR);
++#endif
++	NOTICE("M0_POST: rst0=0x%x gate0=0x%x sel1=0x%x soc=0x%x biu=0x%x sram=0x%x/0x%x gicd=0x%x gicr0=0x%x\n",
++	       mmio_read_32(PMU1CRU_BASE + CRU_SOFTRST_CON(0)),
++	       mmio_read_32(PMU1CRU_BASE + CRU_CLKGATE_CON(0)),
++	       mmio_read_32(PMU1CRU_BASE + CRU_CLKSEL_CON(1)),
++	       mmio_read_32(PMU1GRF_BASE + PMU1GRF_SOC_ST),
++	       mmio_read_32(PMU1GRF_BASE + RK_PMU1GRF_BIU_STS),
++	       sram_magic, sram_state,
++	       mmio_read_32(PLAT_RK_GICD_BASE),
++	       mmio_read_32(PLAT_RK_GICR_BASE + RK_GICR_WAKER_OFF));
++	console_flush();
++}
++#endif /* DEBUG */
++#endif /* RK3588_SUSPEND_WAKEUP */
++
+ static void pm_pll_suspend(void)
+ {
+ 	ddr_data.cru_mode_con = mmio_read_32(CRU_BASE + 0x280);
+@@ -1270,19 +2220,31 @@ static void pm_pll_suspend(void)
+ 
+ 	/* disable bisr_init */
+ 	mmio_write_32(PMU_BASE + PMU2_BISR_CON(0), BITS_WITH_WMASK(0, 0x1, 0));
++#if !RK3588_SUSPEND_WAKEUP
+ 	/* cpll bypass */
+ 	mmio_write_32(CRU_BASE + CRU_PLLS_CON(2, 0), BITS_WITH_WMASK(1u, 1u, 15));
++#endif
+ }
+ 
+ static void pm_pll_restore(void)
+ {
+ 	pm_pll_wait_lock(CRU_BASE + CRU_PLLS_CON(2, 0));
+ 
++#if RK3588_SUSPEND_WAKEUP
++	if ((mmio_read_32(PMU1CRU_BASE + CRU_CLKSEL_CON(1)) & 0xffffU) !=
++	    (ddr_data.pmu1cru_clksel_con1 & 0xffffU)) {
++		mmio_write_32(PMU1CRU_BASE + CRU_CLKSEL_CON(1),
++			      WITH_16BITS_WMSK(ddr_data.pmu1cru_clksel_con1));
++	}
++	dsb();
++	isb();
++#else
+ 	mmio_write_32(CRU_BASE + 0x280, WITH_16BITS_WMSK(ddr_data.cru_mode_con));
+ 	mmio_write_32(BUSSCRU_BASE + 0x280, WITH_16BITS_WMSK(ddr_data.busscru_mode_con));
+ 	mmio_write_32(CRU_BASE + CRU_PLLS_CON(2, 0), WITH_16BITS_WMSK(ddr_data.cpll_con0));
+ 	dsb();
+ 	isb();
++#endif
+ 	mmio_write_32(PMU_BASE + PMU2_BISR_CON(0), WITH_16BITS_WMSK(ddr_data.pmu2_bisr_con0));
+ }
+ 
+@@ -1306,6 +2268,25 @@ int rockchip_soc_sys_pwr_dm_suspend(void)
+ 
+ int rockchip_soc_sys_pwr_dm_resume(void)
+ {
++#if RK3588_SUSPEND_WAKEUP
++	{
++		unsigned int cpu;
++
++		for (cpu = 0U; cpu < PLATFORM_CORE_COUNT; cpu++) {
++			cpuson_flags[cpu] = 0U;
++		}
++		dsb();
++		flush_dcache_range((uintptr_t)cpuson_flags,
++				   sizeof(cpuson_flags));
++		dsb();
++	}
++	psram_sleep_cfg->ddr_flag = 0U;
++#if DEBUG
++	rk3588_resume_cpuon_log_left = (pmusram_data.sleep_debug_en != 0U) ?
++				       (PLATFORM_CORE_COUNT - 1U) : 0U;
++	dram_debug_putc('M');
++#endif
++#endif
+ 	pm_pll_restore();
+ 	dsu_core_restore();
+ 	soc_sleep_restore();
+@@ -1323,6 +2304,28 @@ int rockchip_soc_sys_pwr_dm_resume(void)
+ 
+ void rockchip_soc_sys_pd_pwr_dn_wfi(void)
+ {
++#if RK3588_SUSPEND_WAKEUP
++	rk3588_suspend_debug_dump_before_wfi();
++
++	/*
++	 * HW_ASSISTED_COHERENCY=1 skips PSCI power-down cache maintenance.
++	 * Before VD_LITDSU/DSU powers off, disable MMU/I/D-caches and flush
++	 * L1/L2/L3 to DRAM so suspend state (ddr_data, clk_save, qos/dsu
++	 * regions, PSCI context) survives DSU power-down, then clear
++	 * CLUSTERPWRCTLR_EL1 (CACHEPWR=0) so the DSU accepts the PMU2
++	 * power-down request.
++	 */
++	disable_mmu_icache_el3();
++	dcsw_op_all(DCCISW);
++	dsb();
++	isb();
++
++	mmio_write_32(PMU0SGRF_BASE + PMU0_SGRF_SOC_CON(2), 0x00030001);
++	dsu_pwr_dwn();
++#if DEBUG
++	dram_debug_putc('W');
++#endif
++#endif
+ 	cpus_pd_req_enter_wfi();
+ }
+ 
+diff --git a/plat/rockchip/rk3588/drivers/pmu/pmu.h b/plat/rockchip/rk3588/drivers/pmu/pmu.h
+index 7d8288c..b8d9510 100644
+--- a/plat/rockchip/rk3588/drivers/pmu/pmu.h
++++ b/plat/rockchip/rk3588/drivers/pmu/pmu.h
+@@ -586,4 +586,79 @@ enum bus_state {
+ 	(!!(mmio_read_32(PMU_BASE + PMU2_BUS_IDLE_ACK((id) / 32)) & BIT((id) % 32)))
+ 
+ void pm_pll_wait_lock(uint32_t pll_base);
++
++#if RK3588_SUSPEND_WAKEUP
++/* Rockchip SIP_SUSPEND_MODE (0x82000003) sub-commands */
++#define RK_SUSPEND_MODE_CONFIG		0x01U
++#define RK_WKUP_SOURCE_CONFIG		0x02U
++#define RK_PWM_REGULATOR_CONFIG		0x03U
++#define RK_GPIO_POWER_CONFIG		0x04U
++#define RK_SUSPEND_DEBUG_ENABLE		0x05U
++#define RK_APIOS_SUSPEND_CONFIG		0x06U
++#define RK_VIRTUAL_POWEROFF		0x07U
++#define RK_SUSPEND_WFI_TIME_MS		0x08U
++#define RK_LINUX_PM_STATE		0x09U
++#define RK_SUSPEND_IO_RET_CONFIG	0x0aU
++#define RK_SLEEP_PIN_CONFIG		0x0bU
++#define RK_SLEEP_IO_CONFIG		0x0cU
++
++#define RK_PM_INVALID_GPIO		0xffffU
++
++/* Rockchip DT sleep-mode-config flags (rockchip-rk3588.h) */
++#define RKPM_SLP_ARMPD			BIT(0)
++#define RKPM_SLP_ARMOFF			BIT(1)
++#define RKPM_SLP_ARMOFF_DDRPD		BIT(2)
++#define RKPM_SLP_ARMOFF_LOGOFF		BIT(3)
++#define RKPM_SLP_ARMOFF_PMUOFF		BIT(4)
++#define RKPM_SLP_PMIC_LP		BIT(5)
++#define RKPM_SLP_PMU_HW_PLLS_PD		BIT(8)
++#define RKPM_SLP_PMU_PMUALIVE_32K	BIT(9)
++#define RKPM_SLP_PMU_DIS_OSC		BIT(10)
++#define RKPM_SLP_PMU_DBG		BIT(24)
++
++/* Safe PMU1 hardware wakeup mask (bits 0..16 of PMU1_WAKEUP_INT_CON) */
++#define RK_PMU1_WKUP_SAFE_MASK		0x1ffffU
++
++/* 20-bit max timeout threshold for PMU1_WAKEUP_TIMEOUT_THRESH (~43.7ms @ 24MHz) */
++#define RK_PMU1_WKUP_TIMEOUT_MAX	0xfffffU
++
++/* PMU1GRF/PMU1CRU/GIC/SRAM offsets (for safety guard & DEBUG diagnostics) */
++#define RK_PMU1GRF_BIU_CON		0x50U
++#define RK_PMU1GRF_BIU_STS		0x54U
++#define RK_PMU1GRF_MCU_NOPENDINGTRANS	BIT(0)
++#define RK_PMU1GRF_MCU_LOCKUP		BIT(8)
++#define RK_PMU1CRU_AUTOCS_CM0_CON0	0xd00U
++#define RK_PMU1CRU_AUTOCS_CM0_CON1	0xd04U
++#define RK_PMU1SCRU_SOFTRST_CON(i)	(0xa00U + ((i) * 4U))
++#define RK_PMU_CM0_SRST_BIU		12U
++#define RK_PMU_CM0_SRST_CORE		13U
++#define RK_GIC_ITS_QUIESCENT_LOOP	100000U
++#define RK_GICR_WAKER_OFF		0x14U
++/* Mirrors msi_doorbell_abi.h: region 7 (0xf0000) + PARAM_OFFSET (0x40) + 0x00/0x20 */
++#define RK_MSI_DB_PARAM_MAGIC_ADDR	(SRAM_BASE + 0xf0040U)
++#define RK_MSI_DB_PARAM_STATE_ADDR	(SRAM_BASE + 0xf0060U)
++
++/* VOP sub-power-domain check and reset */
++#define RK_PMU2_VOP_SUBPD_ALL_OFF_MSK	0x49249U
++#define RK_PMU2_VOP_SUBPD_BISR_IDX	5U
++#define RK_PMU2_VOP_SUBPD_BISR_MSK	0xfe00U
++#define RK_VOP_SUBPD_PWR_CON		0x34U
++#define RK_VOP_SUBPD_PWR_ST		0x60U
++#define RK_VOP_SUBPD_PWR_REQ_ALL	0xfeU
++#define RK_VOP_SUBPD_PWR_BUSY_BIT	BIT(8)
++#define RK_VOP_SUBPD_PWR_ST_MSK		0xef00U
++#define RK_VOP_SUBPD_WAIT_LOOP		200U
++
++/* SYS_GRF HDMI HPD offsets (read-only DEBUG diagnostics) */
++#define RK_SYSGRF_SOC_CON2		0x308U
++#define RK_SYSGRF_SOC_CON7		0x31cU
++#define RK_SYSGRF_SOC_STATUS1		0x384U
++
++int rk3588_suspend_mode_handler(uint64_t subcmd, uint64_t config1,
++				uint64_t config2);
++#if DEBUG
++void rk3588_suspend_debug_dump_after_resume(void);
++#endif
++#endif /* RK3588_SUSPEND_WAKEUP */
++
+ #endif /* __PMU_H__ */
+diff --git a/plat/rockchip/rk3588/plat_sip_calls.c b/plat/rockchip/rk3588/plat_sip_calls.c
+index 0aeff5a..1ccfbcd 100644
+--- a/plat/rockchip/rk3588/plat_sip_calls.c
++++ b/plat/rockchip/rk3588/plat_sip_calls.c
+@@ -7,6 +7,9 @@
+ #include <common/debug.h>
+ #include <common/runtime_svc.h>
+ #include <drivers/scmi-msg.h>
++#if RK3588_SUSPEND_WAKEUP
++#include <pmu.h>
++#endif
+ 
+ #include <plat_sip_calls.h>
+ #include <rockchip_sip_svc.h>
+@@ -39,6 +42,11 @@ uintptr_t rockchip_plat_sip_handler(uint32_t smc_fid,
+ 	}
+ 
+ 	switch (smc_fid) {
++#if RK3588_SUSPEND_WAKEUP
++	case RK_SIP_SUSPEND_MODE:
++		SMC_RET1(handle, rk3588_suspend_mode_handler(x1, x2, x3));
++#endif
++
+ 	case RK_SIP_SCMI_AGENT0:
+ 		scmi_smt_fastcall_smc_entry(0);
+ 		SMC_RET1(handle, 0);
+diff --git a/plat/rockchip/rk3588/platform.mk b/plat/rockchip/rk3588/platform.mk
+index 5b26a4d..671e4f9 100644
+--- a/plat/rockchip/rk3588/platform.mk
++++ b/plat/rockchip/rk3588/platform.mk
+@@ -88,6 +88,18 @@ MULTI_CONSOLE_API	:=	1
+ ERRATA_A55_1530923	:=	1
+ WORKAROUND_CVE_2025_10263 :=	1
+ 
++# Optional RK3588 system suspend/wakeup support for open TF-A (default off).
++# When enabled, handles RK_SIP_SUSPEND_MODE (0x82000003), avoids pulling
++# PMIC_SLEEP/power_off_en on boards where PWRCTRL1 is POWOFF, powers off all
++# non-core peripheral PDs (except PD_USB unless RKPM_SLP_PMIC_LP is set),
++# uses safe ARMPD PMU1 mode 1
++# (Core/DSU off with DDR/bus/PLL kept out of conflicting HW FSM paths when
++# closed-source DDR firmware is absent), fixes DSU/cache power-down and
++# PMUSRAM absolute-address early resume, and supports GPIO0 wakeup (pwrkey/RTC).
++RK3588_SUSPEND_WAKEUP	?=	0
++$(eval $(call assert_boolean,RK3588_SUSPEND_WAKEUP))
++$(eval $(call add_define,RK3588_SUSPEND_WAKEUP))
++
+ # System coherency is managed in hardware
+ HW_ASSISTED_COHERENCY	:=	1
+ 
+-- 
+2.43.0
+
