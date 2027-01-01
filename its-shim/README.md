@@ -283,7 +283,7 @@ UEFI 变量 `ItsShimMode`（`UINT8`，`gRK3588DxeFormSetGuid`）配置垫片：�
 
 ### 13.2 开发板实测
 
-测试平台为 Radxa ROCK 5T（16 GB），使用 open TF-A（v2.15.0 快照与 v2.16.0）与 rkbin v1.56 BL31：
+测试平台为 Radxa ROCK 5T（12 GB），使用 open TF-A（v2.15.0 快照与 v2.16.0）与 rkbin v1.56 BL31：
 
 | 测试项 | 结果 |
 |---|---|

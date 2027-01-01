@@ -15,7 +15,7 @@ rules, and the TF-A region uses RK3588_TFA_SIZE.
 
 The shim is disabled by default.
 
-Tested on a Radxa ROCK 5T (16 GB) with an open TF-A v2.15.0 snapshot and
+Tested on a Radxa ROCK 5T (12 GB) with an open TF-A v2.15.0 snapshot and
 v2.16.0 and with rkbin v1.56 BL31: Armbian (device tree, kernel with the
 3588001 workaround), Debian 6.12 booted with ACPI, and Windows 11
 (26100), with the NVMe drive and both RTL8125 actually using MSI/MSI-X

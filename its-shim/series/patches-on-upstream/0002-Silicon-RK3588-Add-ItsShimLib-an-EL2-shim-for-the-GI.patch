@@ -1387,7 +1387,7 @@ index 0000000..31ab0fc
 +| State layout offsets as compiled, against the reader (`test/host/state-offsets.sh` and `test/armbian/shimstat.py` in the companion repository) | match |
 +| EL2 code (every function reachable from the vectors and entry points, following direct branches in the final binary) | 35 functions, all from this library; no FP/SIMD instruction, no indirect branch |
 +
-+### 13.2 Board tests (ROCK 5T, 16 GB, open TF-A v2.15.0 snapshot and v2.16.0, rkbin v1.56 BL31)
++### 13.2 Board tests (ROCK 5T, 12 GB, open TF-A v2.15.0 snapshot and v2.16.0, rkbin v1.56 BL31)
 +
 +| Test | Result |
 +|---|---|

@@ -1,5 +1,7 @@
 # rk3588-its-shim-doorbell：RK3588 上 Windows 的 PCIe MSI 固件方案
 
+[English](README.en.md)
+
 本项目为 RK3588（Radxa ROCK 5T）上的 Windows 11 ARM64 提供两种 PCIe MSI 固件方案：EL2 ITS 垫片（`ItsShimLib`）与 MCU 门铃方案（`PMU_M0`）。
 
 - 读者：使用或审阅本项目固件的开发者与维护者。
@@ -28,7 +30,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 开发板 | Radxa ROCK 5T（RK3588，16 GB 内存） |
+| 开发板 | Radxa ROCK 5T（RK3588，12 GB 内存） |
 | 中断控制器 | GIC-600 r1p6（`GITS_IIDR=0x0201743b`），ITS0（`0xFE640000`）服务 PCIe 段 2、3、4，ITS1（`0xFE660000`）服务段 0、1 |
 | UEFI 固件 | 上游 [edk2-porting/edk2-rk3588](https://github.com/edk2-porting/edk2-rk3588) |
 | BL31 | EL2 ITS 垫片支持 open TF-A（默认子模块）、TF-A v2.16.0 与 rkbin v1.56；MCU 门铃方案仅支持 open TF-A |

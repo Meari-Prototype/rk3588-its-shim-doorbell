@@ -12,7 +12,7 @@ ArmPlatformGetVirtualMemoryMap() 每次启动都发布垫片 HOB；在垫片运�
 
 垫片默认关闭。
 
-测试环境：Radxa ROCK 5T（16 GB），open TF-A v2.15.0 快照与 v2.16.0，以及
+测试环境：Radxa ROCK 5T（12 GB），open TF-A v2.15.0 快照与 v2.16.0，以及
 rkbin v1.56 BL31；系统有 Armbian（设备树，内核带 3588001 处理）、以 ACPI
 启动的 Debian 6.12、Windows 11（26100）；NVMe 与两块 RTL8125 实际经 ITS 使用
 MSI/MSI-X（RTL8852BE 在 Windows rtw89win 0.0.12.22 下跳过消息中断资源，实际
